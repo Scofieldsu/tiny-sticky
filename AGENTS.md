@@ -11,6 +11,7 @@
 - 界面、扫描和清单解析在 `src\`。语言停在 C# 10，目标是 .NET Framework 4.8、x64、WinForms。不要引入 NuGet，也不要改成 .NET 6 以上，否则这台机器上现成的编译器和运行时对不上。
 - 只通过 `build.ps1` 打包。它会把根目录的 `services.json` 写进 `src\EmbeddedJson.cs`、把版本号写进 `src\BuildInfo.cs`，再调用 csc。这两个是生成文件，不要手改。
 - `src\app.ico` 由 `src\IconArt.cs` 画出来。改了图标画法就运行 `dist\TinySticky.exe --write-icon src\app.ico | Out-Host` 重新生成并提交，不要用别的工具改这个文件。
+- `docs\` 下的 png 是 README 的配图，由 `docs\screenshots.ps1` 调用 `--snapshot --scale 2` 画出来。改了窗口上的字、排版或颜色，就重新编译、运行这个脚本，把新图和代码一起提交；不要用手工截图替换。
 - 界面文案用中文。默认宽约 480，高度包住内容，可以拖边缘改大小，放不下时用滚轮翻。不要加第二块窗口或设置页。
 - 默认清单只登记这台机器上长期开着的服务。临时端口让扫描落到「未登记」，不要为了少一行字把它们写进清单。端口每次启动都会变的程序用 `process` 按进程名登记，不要写死端口；不要给 python、node 这类通用程序写 `process`。
 

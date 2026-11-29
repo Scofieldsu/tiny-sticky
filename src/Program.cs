@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Drawing.Text;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -21,13 +23,18 @@ namespace TinySticky {
                 if (command == "--self-test") return SelfTest(args.Length > 1 ? args[1] : null);
                 if (command == "--scan") return Scan(args.Length > 1 ? args[1] : null);
                 if (command == "--snapshot") {
-                    string path = "preview.png";
-                    bool live = false;
+                    var shot = new SnapshotOptions();
                     for (int i = 1; i < args.Length; i++) {
-                        if (args[i] == "--live") live = true;
-                        else path = args[i];
+                        string arg = args[i];
+                        if (arg == "--live") shot.Live = true;
+                        else if (arg == "--collapsed") shot.Collapsed = true;
+                        else if (arg == "--all") shot.AllUnknown = true;
+                        else if (arg == "--theme" && i + 1 < args.Length) shot.Theme = args[++i];
+                        else if (arg == "--scale" && i + 1 < args.Length)
+                            shot.Scale = Math.Max(1, Math.Min(3, double.Parse(args[++i], CultureInfo.InvariantCulture)));
+                        else shot.Path = arg;
                     }
-                    return Snapshot(path, live);
+                    return Snapshot(shot);
                 }
                 if (command == "--write-icon") return WriteIcon(args.Length > 1 ? args[1] : "app.ico");
                 return Run();
@@ -73,31 +80,49 @@ namespace TinySticky {
         }
 
         static int WriteIcon(string path) {
-            IconArt.WriteIco(path);
+            if (string.Equals(Path.GetExtension(path), ".png", StringComparison.OrdinalIgnoreCase)) IconArt.WritePng(path, 256);
+            else IconArt.WriteIco(path);
             EnsureConsole();
             Console.WriteLine(Path.GetFullPath(path));
             return 0;
         }
 
-        static int Snapshot(string path, bool live) {
+        sealed class SnapshotOptions {
+            public string Path = "preview.png";
+            public bool Live;
+            public bool Collapsed;
+            public bool AllUnknown;
+            public string Theme;
+            public double Scale = 1;
+        }
+
+        static int Snapshot(SnapshotOptions shot) {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Board board = live ? BoardBuilder.Build(null) : SampleBoard();
-            string note = live ? null : "示例提醒：周五 18:00 重启 MinIO，有事找值班同学";
-            using (var form = new StickyForm(WindowSettings.CreateDefault(), false, note)) {
+            Board board = shot.Live ? BoardBuilder.Build(null) : SampleBoard();
+            string note = shot.Live ? null : "示例提醒：周五 18:00 重启 MinIO，有事找值班同学";
+            WindowSettings settings = WindowSettings.CreateDefault();
+            if (!string.IsNullOrEmpty(shot.Theme)) settings.theme = shot.Theme;
+            settings.collapsed = shot.Collapsed;
+            using (var form = new StickyForm(settings, false, note)) {
+                form.FixedDpi = (int)Math.Round(96 * shot.Scale);
+                if (shot.AllUnknown) form.ShowAllUnknown();
                 IntPtr handle = form.Handle;
                 if (handle == IntPtr.Zero) return 1;
                 form.SetBoard(board);
-                using (var bitmap = new Bitmap(Math.Max(1, form.ClientSize.Width), Math.Max(1, form.ClientSize.Height))) {
-                    using (Graphics graphics = Graphics.FromImage(bitmap))
+                // GDI text drops anti-aliasing on 32-bit bitmaps, so draw on an opaque one.
+                using (var bitmap = new Bitmap(Math.Max(1, form.ClientSize.Width), Math.Max(1, form.ClientSize.Height), PixelFormat.Format24bppRgb)) {
+                    using (Graphics graphics = Graphics.FromImage(bitmap)) {
+                        graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
                         form.Render(graphics);
-                    string full = Path.GetFullPath(path);
+                    }
+                    string full = Path.GetFullPath(shot.Path);
                     Directory.CreateDirectory(Path.GetDirectoryName(full));
                     bitmap.Save(full, ImageFormat.Png);
                 }
             }
             EnsureConsole();
-            Console.WriteLine(Path.GetFullPath(path));
+            Console.WriteLine(Path.GetFullPath(shot.Path));
             return 0;
         }
 

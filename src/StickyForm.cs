@@ -88,6 +88,8 @@ namespace TinySticky {
         Color Muted;
         Color Line;
 
+        internal int FixedDpi { get; set; }
+
         internal StickyForm(WindowSettings settings, bool persist, string note = null) {
             _settings = settings ?? WindowSettings.CreateDefault();
             _persist = persist;
@@ -123,6 +125,10 @@ namespace TinySticky {
                 _saveTimer.Interval = 600;
                 _saveTimer.Tick += delegate { Persist(); };
             }
+        }
+
+        internal void ShowAllUnknown() {
+            _showAllUnknown = true;
         }
 
         internal void SetBoard(Board board) {
@@ -1066,7 +1072,10 @@ namespace TinySticky {
         }
 
         int Dpi {
-            get { return IsHandleCreated && DeviceDpi > 0 ? DeviceDpi : 96; }
+            get {
+                if (FixedDpi > 0) return FixedDpi;
+                return IsHandleCreated && DeviceDpi > 0 ? DeviceDpi : 96;
+            }
         }
 
         int Scale(int dip) {
@@ -1315,6 +1324,8 @@ namespace TinySticky {
         }
 
         Size WorkingSize() {
+            // Snapshots are never shown, so they should not be cut to the size of this machine's screen.
+            if (!_persist) return new Size(1 << 16, 1 << 16);
             Rectangle area = Screen.PrimaryScreen.WorkingArea;
             try {
                 if (IsHandleCreated) area = Screen.FromControl(this).WorkingArea;

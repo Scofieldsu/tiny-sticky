@@ -61,6 +61,14 @@ namespace TinySticky {
             }
         }
 
+        internal static void WritePng(string path, int size) {
+            string full = Path.GetFullPath(path);
+            string dir = Path.GetDirectoryName(full);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            using (Bitmap bitmap = Draw(size, Color.Empty))
+                bitmap.Save(full, ImageFormat.Png);
+        }
+
         internal static void WriteIco(string path) {
             var images = new List<byte[]>();
             foreach (int size in FileSizes) {
