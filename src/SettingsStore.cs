@@ -49,7 +49,7 @@ namespace TinySticky {
                     if (!File.Exists(path)) continue;
                     DateTime when = File.GetLastWriteTimeUtc(path);
                     if (found && when < newest) continue;
-                    text = Clean(File.ReadAllText(path));
+                    text = Clean(Catalog.ReadShared(path));
                     newest = when;
                     found = true;
                 } catch {
@@ -84,7 +84,7 @@ namespace TinySticky {
             return new[] { common, @"C:\srv\sticky-note.txt", beside };
         }
 
-        static string Clean(string text) {
+        internal static string Clean(string text) {
             if (string.IsNullOrWhiteSpace(text)) return "";
             text = text.Replace('\r', ' ').Replace('\n', ' ').Trim();
             while (text.Contains("  ")) text = text.Replace("  ", " ");

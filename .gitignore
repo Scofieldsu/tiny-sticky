@@ -2,3 +2,4 @@
 *.exe
 dist/
 src/EmbeddedJson.cs
+src/BuildInfo.cs

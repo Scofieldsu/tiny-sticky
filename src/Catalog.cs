@@ -2,11 +2,21 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Threading;
 using System.Web.Script.Serialization;
 
 namespace TinySticky {
     internal static class Catalog {
         const string SharedPath = @"C:\srv\services.json";
+
+        // Windows hands out ports from 49152 up when a program asks for "any free port".
+        internal const int DynamicPortStart = 49152;
+
+        // Many unrelated programs run under these names, so a catalog entry must never claim them by name.
+        static readonly HashSet<string> GenericHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "python", "pythonw", "py", "node", "java", "javaw", "dotnet", "ruby", "php", "php-cgi",
+            "perl", "deno", "bun", "powershell", "pwsh", "cmd", "wslrelay", "com.docker.backend"
+        };
 
         internal static CatalogLoad Load() {
             string beside = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "services.json");
@@ -19,9 +29,16 @@ namespace TinySticky {
             return EmbeddedJson.Text;
         }
 
+        // Readers must not block File.Replace from another user's sticky.
+        internal static string ReadShared(string path) {
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var reader = new StreamReader(stream, Encoding.UTF8, true))
+                return reader.ReadToEnd();
+        }
+
         static CatalogLoad ReadFile(string path) {
             try {
-                string json = File.ReadAllText(path);
+                string json = ReadShared(path);
                 CatalogLoad load = Parse(json, path, null);
                 load.Path = path;
                 return load;
@@ -61,49 +78,92 @@ namespace TinySticky {
             return load;
         }
 
-        internal static void Upsert(string path, string name, IList<int> ports) {
+        internal static string CleanProcess(string process) {
+            if (string.IsNullOrWhiteSpace(process)) return null;
+            string name = process.Trim();
+            if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) name = name.Substring(0, name.Length - 4).TrimEnd();
+            return name.Length == 0 ? null : name;
+        }
+
+        internal static bool IsGenericHost(string process) {
+            string name = CleanProcess(process);
+            return name == null || GenericHosts.Contains(name);
+        }
+
+        // Fixed ports are written as-is. Random ports are never pinned: the entry follows the process
+        // by name instead, unless the name is shared by unrelated programs.
+        internal static void Upsert(string path, string name, string process, IList<int> ports) {
             if (string.IsNullOrWhiteSpace(path)) throw new InvalidOperationException("没有可写的清单");
             name = (name ?? "").Trim();
             if (name.Length == 0) throw new InvalidOperationException("名字是空的");
             if (ports == null || ports.Count == 0) throw new InvalidOperationException("没有端口");
             List<ServiceDefinition> services;
             if (File.Exists(path)) {
-                CatalogLoad load = Parse(File.ReadAllText(path), path, null);
+                CatalogLoad load = Parse(ReadShared(path), path, null);
                 if (!string.IsNullOrEmpty(load.Error)) throw new InvalidOperationException(load.Error);
                 services = load.Services;
             } else {
                 services = Parse(EmbeddedJson.Text, null, null).Services;
             }
-            var wanted = new HashSet<int>();
+            var fixedPorts = new SortedSet<int>();
+            var dynamicPorts = new SortedSet<int>();
             foreach (int port in ports) {
-                if (port >= 1 && port <= 65535) wanted.Add(port);
+                if (port < 1 || port > 65535) continue;
+                if (port < DynamicPortStart) fixedPorts.Add(port);
+                else dynamicPorts.Add(port);
             }
-            if (wanted.Count == 0) throw new InvalidOperationException("没有端口");
+            if (fixedPorts.Count == 0 && dynamicPorts.Count == 0) throw new InvalidOperationException("没有端口");
+            process = CleanProcess(process);
+            bool byProcess = dynamicPorts.Count > 0 && !IsGenericHost(process)
+                && !process.StartsWith("pid ", StringComparison.Ordinal);
+            SortedSet<int> wanted = fixedPorts.Count > 0 ? fixedPorts : byProcess ? new SortedSet<int>() : dynamicPorts;
+
             ServiceDefinition found = null;
             foreach (ServiceDefinition svc in services) {
-                if (SamePorts(svc, wanted)) {
+                bool sameProcess = byProcess && string.Equals(CleanProcess(svc.process), process, StringComparison.OrdinalIgnoreCase);
+                if (sameProcess || (wanted.Count > 0 && SamePorts(svc, wanted))) {
                     found = svc;
                     break;
                 }
             }
             if (found != null) {
                 found.name = name;
+                if (byProcess && CleanProcess(found.process) == null) found.process = process;
             } else {
                 var created = new ServiceDefinition();
                 created.name = name;
+                created.process = byProcess ? process : null;
                 created.ports = new List<PortDefinition>();
                 foreach (int port in wanted) created.ports.Add(new PortDefinition { port = port, label = "" });
                 services.Add(created);
             }
-            Directory.CreateDirectory(Path.GetDirectoryName(path));
-            string text = Format(services);
-            string tmp = path + ".tmp";
-            File.WriteAllText(tmp, text, new UTF8Encoding(true));
-            if (File.Exists(path)) File.Replace(tmp, path, null);
-            else File.Move(tmp, path);
+            Write(path, Format(services));
         }
 
-        static bool SamePorts(ServiceDefinition svc, HashSet<int> ports) {
+        static void Write(string path, string text) {
+            string dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            string tmp = path + ".tmp";
+            File.WriteAllText(tmp, text, new UTF8Encoding(true));
+            try {
+                for (int attempt = 0; ; attempt++) {
+                    try {
+                        if (File.Exists(path)) File.Replace(tmp, path, null);
+                        else File.Move(tmp, path);
+                        return;
+                    } catch (IOException) when (attempt < 4) {
+                        Thread.Sleep(100);
+                    }
+                }
+            } finally {
+                try {
+                    if (File.Exists(tmp)) File.Delete(tmp);
+                } catch {
+                }
+            }
+        }
+
+        static bool SamePorts(ServiceDefinition svc, SortedSet<int> ports) {
             if (svc.ports == null || svc.ports.Count != ports.Count) return false;
             foreach (PortDefinition port in svc.ports) {
                 if (!ports.Contains(port.port)) return false;
@@ -116,21 +176,29 @@ namespace TinySticky {
             sb.Append("[\n");
             for (int i = 0; i < services.Count; i++) {
                 ServiceDefinition svc = services[i];
-                sb.Append("  {\n");
-                sb.Append("    \"name\": \"").Append(Esc(svc.name)).Append("\"");
+                var fields = new List<string>();
+                fields.Add("    \"name\": \"" + Esc(svc.name) + "\"");
                 if (!string.IsNullOrWhiteSpace(svc.health))
-                    sb.Append(",\n    \"health\": \"").Append(Esc(svc.health.Trim())).Append("\"");
-                sb.Append(",\n    \"ports\": [\n");
-                for (int p = 0; p < svc.ports.Count; p++) {
-                    PortDefinition port = svc.ports[p];
-                    sb.Append("      { \"port\": ").Append(port.port);
-                    if (!string.IsNullOrWhiteSpace(port.label))
-                        sb.Append(", \"label\": \"").Append(Esc(port.label.Trim())).Append("\"");
-                    sb.Append(" }");
-                    if (p + 1 < svc.ports.Count) sb.Append(",");
-                    sb.Append("\n");
+                    fields.Add("    \"health\": \"" + Esc(svc.health.Trim()) + "\"");
+                string process = CleanProcess(svc.process);
+                if (process != null)
+                    fields.Add("    \"process\": \"" + Esc(process) + "\"");
+                if (svc.ports != null && svc.ports.Count > 0) {
+                    var ports = new StringBuilder();
+                    ports.Append("    \"ports\": [\n");
+                    for (int p = 0; p < svc.ports.Count; p++) {
+                        PortDefinition port = svc.ports[p];
+                        ports.Append("      { \"port\": ").Append(port.port);
+                        if (!string.IsNullOrWhiteSpace(port.label))
+                            ports.Append(", \"label\": \"").Append(Esc(port.label.Trim())).Append("\"");
+                        ports.Append(" }");
+                        if (p + 1 < svc.ports.Count) ports.Append(",");
+                        ports.Append("\n");
+                    }
+                    ports.Append("    ]");
+                    fields.Add(ports.ToString());
                 }
-                sb.Append("    ]\n  }");
+                sb.Append("  {\n").Append(string.Join(",\n", fields)).Append("\n  }");
                 if (i + 1 < services.Count) sb.Append(",");
                 sb.Append("\n");
             }
@@ -144,21 +212,25 @@ namespace TinySticky {
         }
 
         static ServiceDefinition Normalize(ServiceDefinition svc) {
-            if (svc == null || string.IsNullOrWhiteSpace(svc.name) || svc.ports == null) return null;
+            if (svc == null || string.IsNullOrWhiteSpace(svc.name)) return null;
+            string process = CleanProcess(svc.process);
             var ports = new List<PortDefinition>();
             var seen = new HashSet<int>();
-            foreach (PortDefinition port in svc.ports) {
-                if (port == null || port.port < 1 || port.port > 65535) continue;
-                if (!seen.Add(port.port)) continue;
-                ports.Add(new PortDefinition {
-                    port = port.port,
-                    label = string.IsNullOrWhiteSpace(port.label) ? "" : port.label.Trim()
-                });
+            if (svc.ports != null) {
+                foreach (PortDefinition port in svc.ports) {
+                    if (port == null || port.port < 1 || port.port > 65535) continue;
+                    if (!seen.Add(port.port)) continue;
+                    ports.Add(new PortDefinition {
+                        port = port.port,
+                        label = string.IsNullOrWhiteSpace(port.label) ? "" : port.label.Trim()
+                    });
+                }
             }
-            if (ports.Count == 0) return null;
+            if (ports.Count == 0 && process == null) return null;
             return new ServiceDefinition {
                 name = svc.name.Trim(),
                 health = string.IsNullOrWhiteSpace(svc.health) ? null : svc.health.Trim(),
+                process = process,
                 ports = ports
             };
         }

@@ -4,7 +4,7 @@ using System.Threading.Tasks;
 
 namespace TinySticky {
     internal static class BoardBuilder {
-        internal static Board Build() {
+        internal static Board Build(HealthMemory memory) {
             CatalogLoad catalog = Catalog.Load();
             string scanError = null;
             List<Listener> listeners = null;
@@ -22,17 +22,23 @@ namespace TinySticky {
                 board.ScanFailed = true;
                 board.CatalogError = "端口扫描失败：" + scanError;
                 board.Unknown.Clear();
+                board.UnknownGroups.Clear();
                 foreach (ServiceView service in board.Services)
                     service.State = RunState.Unknown;
                 return board;
             }
 
+            HealthMemory health = memory ?? new HealthMemory(1);
             var pending = new List<Task>();
             foreach (ServiceView service in board.Services) {
-                if (service.State != RunState.Up || string.IsNullOrWhiteSpace(service.HealthUrl)) continue;
+                string key = service.Name + "\n" + service.HealthUrl;
+                if (service.State != RunState.Up || string.IsNullOrWhiteSpace(service.HealthUrl)) {
+                    health.Reset(key);
+                    continue;
+                }
                 ServiceView target = service;
                 pending.Add(Task.Run(delegate {
-                    if (!Health.Probe(target.HealthUrl, 1000))
+                    if (health.Failing(key, Health.Probe(target.HealthUrl, 1000)))
                         target.State = RunState.Unhealthy;
                 }));
             }

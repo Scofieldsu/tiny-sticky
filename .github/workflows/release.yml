@@ -17,11 +17,14 @@ jobs:
 
       - name: Build
         shell: pwsh
-        run: ./build.ps1
+        run: ./build.ps1 -Version "${{ github.ref_name }}"
 
+      # TinySticky.exe is a GUI program: without the pipe PowerShell returns at once and never sees its exit code.
       - name: Self-test
         shell: pwsh
-        run: ./dist/TinySticky.exe --self-test
+        run: |
+          ./dist/TinySticky.exe --self-test | Out-Host
+          exit $LASTEXITCODE
 
       - name: Publish release
         shell: pwsh

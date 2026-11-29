@@ -18,6 +18,7 @@ namespace TinySticky {
     internal sealed class ServiceDefinition {
         public string name { get; set; }
         public string health { get; set; }
+        public string process { get; set; }
         public List<PortDefinition> ports { get; set; }
     }
 
@@ -38,8 +39,10 @@ namespace TinySticky {
     internal sealed class ServiceView {
         public string Name;
         public string HealthUrl;
+        public string Process;
         public RunState State;
         public bool LocalOnly;
+        public DateTime? Since;
         public readonly List<PortView> Ports = new List<PortView>();
     }
 
@@ -50,9 +53,24 @@ namespace TinySticky {
         public bool LoopbackOnly;
     }
 
+    internal sealed class UnknownGroup {
+        public string Name;
+        public bool LoopbackOnly;
+        public readonly List<int> Ports = new List<int>();
+
+        public string PortText() {
+            int count = Math.Min(3, Ports.Count);
+            string text = Ports[0].ToString();
+            for (int i = 1; i < count; i++) text += " · " + Ports[i];
+            if (Ports.Count > count) text += " 共 " + Ports.Count + " 个";
+            return text;
+        }
+    }
+
     internal sealed class Board {
         public readonly List<ServiceView> Services = new List<ServiceView>();
         public readonly List<UnknownView> Unknown = new List<UnknownView>();
+        public readonly List<UnknownGroup> UnknownGroups = new List<UnknownGroup>();
         public string CatalogPath;
         public string CatalogError;
         public bool ScanFailed;

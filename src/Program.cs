@@ -4,9 +4,12 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace TinySticky {
@@ -17,7 +20,16 @@ namespace TinySticky {
             try {
                 if (command == "--self-test") return SelfTest(args.Length > 1 ? args[1] : null);
                 if (command == "--scan") return Scan(args.Length > 1 ? args[1] : null);
-                if (command == "--snapshot") return Snapshot(args.Length > 1 ? args[1] : "preview.png");
+                if (command == "--snapshot") {
+                    string path = "preview.png";
+                    bool live = false;
+                    for (int i = 1; i < args.Length; i++) {
+                        if (args[i] == "--live") live = true;
+                        else path = args[i];
+                    }
+                    return Snapshot(path, live);
+                }
+                if (command == "--write-icon") return WriteIcon(args.Length > 1 ? args[1] : "app.ico");
                 return Run();
             } catch (Exception ex) {
                 Log(ex);
@@ -47,7 +59,7 @@ namespace TinySticky {
 
         static int Scan(string reportPath) {
             EnsureConsole();
-            Board board = BoardBuilder.Build();
+            Board board = BoardBuilder.Build(null);
             var buffer = new StringWriter();
             TextWriter previous = Console.Out;
             Console.SetOut(buffer);
@@ -60,11 +72,19 @@ namespace TinySticky {
             return board.ScanFailed ? 1 : 0;
         }
 
-        static int Snapshot(string path) {
+        static int WriteIcon(string path) {
+            IconArt.WriteIco(path);
+            EnsureConsole();
+            Console.WriteLine(Path.GetFullPath(path));
+            return 0;
+        }
+
+        static int Snapshot(string path, bool live) {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Board board = BoardBuilder.Build();
-            using (var form = new StickyForm(WindowSettings.CreateDefault(), false)) {
+            Board board = live ? BoardBuilder.Build(null) : SampleBoard();
+            string note = live ? null : "示例提醒：周五 18:00 重启 MinIO，有事找值班同学";
+            using (var form = new StickyForm(WindowSettings.CreateDefault(), false, note)) {
                 IntPtr handle = form.Handle;
                 if (handle == IntPtr.Zero) return 1;
                 form.SetBoard(board);
@@ -79,6 +99,50 @@ namespace TinySticky {
             EnsureConsole();
             Console.WriteLine(Path.GetFullPath(path));
             return 0;
+        }
+
+        // Fixed data so the preview shows every state and looks the same on every machine.
+        static Board SampleBoard() {
+            List<ServiceDefinition> services = Catalog.Parse(
+                "[{\"name\":\"MinIO\",\"ports\":[{\"port\":9000,\"label\":\"API\"},{\"port\":9001,\"label\":\"控制台\"}]}," +
+                "{\"name\":\"测试服务\",\"ports\":[{\"port\":5000,\"label\":\"后台\"},{\"port\":8082,\"label\":\"代理\"}," +
+                "{\"port\":8083,\"label\":\"抓包\"},{\"port\":8899,\"label\":\"API\"}]}," +
+                "{\"name\":\"报表\",\"ports\":[{\"port\":7000,\"label\":\"页面\"}]}," +
+                "{\"name\":\"Gitea\",\"health\":\"http://127.0.0.1:3000/api/healthz\",\"ports\":[{\"port\":3000,\"label\":\"页面\"}]}," +
+                "{\"name\":\"DeepSeek Harness\",\"process\":\"DeepSeek Harness\"}]",
+                null,
+                null).Services;
+            var listeners = new List<Listener> {
+                Listen(9000, 10, "minio", false), Listen(9001, 10, "minio", false),
+                Listen(5000, 20, "python", false), Listen(8082, 20, "python", false), Listen(8899, 20, "python", false),
+                Listen(3000, 30, "gitea", false),
+                Listen(37775, 40, "DeepSeek Harness", false), Listen(50532, 40, "DeepSeek Harness", true),
+                Listen(6001, 50, "python", false),
+                Listen(3199, 60, "node", false), Listen(5180, 60, "node", false),
+                Listen(8440, 70, "DingTalk", true), Listen(56805, 70, "DingTalk", true), Listen(62910, 70, "DingTalk", true),
+                Listen(42033, 80, "Code", true), Listen(56571, 80, "Code", true),
+                Listen(15721, 90, "cc-switch", true),
+                Listen(57521, 91, "MyClash", true)
+            };
+            Board board = Classifier.Classify(services, listeners);
+            DateTime at = DateTime.Today.AddHours(9).AddMinutes(30);
+            board.ScannedAt = at;
+            board.CatalogPath = @"C:\srv\services.json";
+            foreach (ServiceView service in board.Services) {
+                if (service.Name == "Gitea") {
+                    service.State = RunState.Unhealthy;
+                    service.Since = at.AddMinutes(-4);
+                } else if (service.Name == "测试服务") {
+                    service.Since = at.AddMinutes(-18);
+                } else if (service.Name == "报表") {
+                    service.Since = at.AddMinutes(-50);
+                }
+            }
+            return board;
+        }
+
+        static Listener Listen(int port, int pid, string process, bool loopback) {
+            return new Listener { Port = port, Pid = pid, ProcessName = process, Loopback = loopback };
         }
 
         static int SelfTest(string reportPath) {
@@ -142,6 +206,80 @@ namespace TinySticky {
             check(!mixed.Services[0].Ports[0].LoopbackOnly, "a public socket clears loopback-only");
 
             check(!Health.Probe("http://127.0.0.1:1/", 800), "closed port is unhealthy");
+            check(ProbeRedirect(), "a redirect counts as healthy");
+            var memory = new HealthMemory(2);
+            check(!memory.Failing("svc", false) && memory.Failing("svc", false), "two failed probes in a row mark a service unhealthy");
+            check(!memory.Failing("svc", true) && !memory.Failing("svc", false), "a good probe resets the count");
+
+            CatalogLoad withProcess = Catalog.Parse(
+                "[{\"name\":\"Harness\",\"process\":\"DeepSeek Harness.exe\"}," +
+                "{\"name\":\"钉钉\",\"process\":\"DingTalk\",\"ports\":[{\"port\":8440}]},{\"name\":\"空\"}]",
+                null,
+                null);
+            check(withProcess.Services.Count == 2 && withProcess.Services[0].ports.Count == 0
+                && withProcess.Services[0].process == "DeepSeek Harness", "process-only entry is kept and .exe is dropped");
+            var processListeners = new List<Listener> {
+                Listen(37775, 7, "DeepSeek Harness", false),
+                Listen(60411, 7, "deepseek harness", true),
+                Listen(8440, 8, "DingTalk", true),
+                Listen(56805, 8, "DingTalk", true),
+                Listen(6001, 9, "python", false)
+            };
+            Board byProcess = Classifier.Classify(withProcess.Services, processListeners);
+            check(byProcess.Services[0].State == RunState.Up && byProcess.Services[0].Ports.Count == 2, "process entry lists the ports it holds now");
+            check(byProcess.Services[1].State == RunState.Up && byProcess.Services[1].Ports.Count == 2, "fixed port plus the process's other ports");
+            check(byProcess.Unknown.Count == 1 && byProcess.Unknown[0].Port == 6001, "ports held by a listed process are not unregistered");
+            Board processDown = Classifier.Classify(withProcess.Services, new List<Listener>());
+            check(processDown.Services[0].State == RunState.Down && processDown.Services[0].Ports.Count == 0, "process entry is down when it listens nowhere");
+
+            var scattered = new List<Listener> {
+                Listen(56805, 8, "DingTalk", true),
+                Listen(8440, 8, "DingTalk", true),
+                Listen(6001, 9, "python", false),
+                Listen(3199, 10, "node", true),
+                Listen(5180, 10, "node", false)
+            };
+            Board grouped = Classifier.Classify(new List<ServiceDefinition>(), scattered);
+            check(grouped.UnknownGroups.Count == 3, "unregistered ports are grouped by process");
+            check(grouped.UnknownGroups[0].Name == "node" && grouped.UnknownGroups[1].Name == "python"
+                && grouped.UnknownGroups[2].Name == "DingTalk", "programs reachable from outside come first");
+
+            check(SharedNote.Clean("  周五\r\n重启   MinIO ") == "周五 重启 MinIO", "note is kept on one line");
+            check(SharedNote.Clean(new string('字', 260)).Length == 200, "note is capped at 200 characters");
+
+            string scratch = ScratchDir();
+            check(scratch != null, "scratch folder is writable");
+            if (scratch != null) {
+                try {
+                    string path = Path.Combine(scratch, "services.json");
+                    File.WriteAllText(path, Catalog.EmbeddedText(), new UTF8Encoding(true));
+                    Catalog.Upsert(path, "钉钉", "DingTalk", new List<int> { 8440, 56805, 62910 });
+                    Catalog.Upsert(path, "Harness", "DeepSeek Harness", new List<int> { 60411 });
+                    Catalog.Upsert(path, "脚本", "python", new List<int> { 6001 });
+                    Catalog.Upsert(path, "脚本服务", "python", new List<int> { 6001 });
+                    CatalogLoad saved = Catalog.Parse(File.ReadAllText(path), path, null);
+                    ServiceDefinition ding = Find(saved, "钉钉");
+                    check(ding != null && ding.ports.Count == 1 && ding.ports[0].port == 8440 && ding.process == "DingTalk",
+                        "rename pins fixed ports and follows the process for random ones");
+                    ServiceDefinition harness = Find(saved, "Harness");
+                    check(harness != null && harness.ports.Count == 0 && harness.process == "DeepSeek Harness",
+                        "random-only ports are registered by process name");
+                    ServiceDefinition script = Find(saved, "脚本服务");
+                    check(Find(saved, "脚本") == null && script != null && script.process == null,
+                        "renaming the same ports updates in place and python is never matched by name");
+                    check(saved.Services.Count == 5 && saved.Services[0].name == "MinIO"
+                        && saved.Services[0].ports[1].label == "控制台" && saved.Services[0].health != null,
+                        "existing entries survive a rewrite");
+                    check(!File.Exists(path + ".tmp"), "no temp file is left behind");
+                } catch (Exception ex) {
+                    check(false, "catalog upsert: " + ex.Message);
+                } finally {
+                    try {
+                        Directory.Delete(scratch, true);
+                    } catch {
+                    }
+                }
+            }
 
             List<Listener> live = PortScanner.Scan();
             bool sane = live.Count > 0;
@@ -158,16 +296,65 @@ namespace TinySticky {
             return failed == 0 ? 0 : 1;
         }
 
+        static ServiceDefinition Find(CatalogLoad load, string name) {
+            foreach (ServiceDefinition svc in load.Services) {
+                if (svc.name == name) return svc;
+            }
+            return null;
+        }
+
+        static string ScratchDir() {
+            foreach (string root in new[] { Path.GetTempPath(), AppDomain.CurrentDomain.BaseDirectory }) {
+                try {
+                    string dir = Path.Combine(root, "TinySticky-self-test-" + Process.GetCurrentProcess().Id);
+                    Directory.CreateDirectory(dir);
+                    string probe = Path.Combine(dir, "probe");
+                    File.WriteAllText(probe, "");
+                    File.Delete(probe);
+                    return dir;
+                } catch {
+                }
+            }
+            return null;
+        }
+
+        static bool ProbeRedirect() {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            try {
+                int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                Task serve = Task.Run(delegate {
+                    using (TcpClient client = listener.AcceptTcpClient())
+                    using (NetworkStream stream = client.GetStream()) {
+                        stream.ReadTimeout = 2000;
+                        stream.Read(new byte[2048], 0, 2048);
+                        byte[] reply = Encoding.ASCII.GetBytes(
+                            "HTTP/1.1 302 Found\r\nLocation: /login\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        stream.Write(reply, 0, reply.Length);
+                    }
+                });
+                bool ok = Health.Probe("http://127.0.0.1:" + port + "/", 2000);
+                try {
+                    serve.Wait(2000);
+                } catch {
+                }
+                return ok;
+            } finally {
+                listener.Stop();
+            }
+        }
+
         internal static void PrintBoard(Board board) {
             Console.WriteLine(board.ScanFailed ? "scan failed" : "scan ok");
             if (!string.IsNullOrEmpty(board.CatalogError)) Console.WriteLine("catalog: " + board.CatalogError);
             Console.WriteLine("catalog file: " + (board.CatalogPath ?? "(embedded)"));
             foreach (ServiceView service in board.Services) {
-                Console.WriteLine(service.Name + "  " + service.State + (service.LocalOnly ? "  local" : ""));
+                Console.WriteLine(service.Name + "  " + service.State + (service.LocalOnly ? "  local" : "")
+                    + (string.IsNullOrEmpty(service.Process) ? "" : "  process " + service.Process));
                 foreach (PortView port in service.Ports)
                     Console.WriteLine("  " + port.Port + " " + port.Label + "  " + (port.Listening ? "listen" : "down"));
             }
-            Console.WriteLine("unknown " + board.Unknown.Count);
+            Console.WriteLine("unknown " + board.UnknownGroups.Count + " programs, " + board.Unknown.Count + " ports");
             foreach (UnknownView item in board.Unknown)
                 Console.WriteLine("  " + item.Port + "  " + item.ProcessName + "  pid " + item.Pid + (item.LoopbackOnly ? "  local" : ""));
         }

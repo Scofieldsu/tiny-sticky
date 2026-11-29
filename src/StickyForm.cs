@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Windows.Forms;
 
@@ -12,23 +13,35 @@ namespace TinySticky {
         static readonly Color Good = Color.FromArgb(27, 127, 58);
         static readonly Color Bad = Color.FromArgb(198, 40, 40);
         static readonly Color Warn = Color.FromArgb(191, 98, 0);
+        const int UnknownPreview = 6;
         static readonly TextFormatFlags LeftText =
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding |
             TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
         static readonly TextFormatFlags RightText =
             TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding |
             TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+        static readonly TextFormatFlags CenterText =
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding |
+            TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+        static readonly TextFormatFlags PathText =
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding |
+            TextFormatFlags.SingleLine | TextFormatFlags.PathEllipsis | TextFormatFlags.NoPrefix;
+        static readonly TextFormatFlags MeasureFlags =
+            TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
         static readonly TextFormatFlags WrapText =
             TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.WordBreak |
             TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
 
         readonly WindowSettings _settings;
         readonly bool _persist;
-        readonly List<DrawText> _texts = new List<DrawText>();
-        readonly List<DrawDot> _dots = new List<DrawDot>();
+        readonly bool _fixedNote;
+        readonly List<DrawOp> _ops = new List<DrawOp>();
         readonly List<RowHit> _hits = new List<RowHit>();
         readonly ContextMenuStrip _menu = new ContextMenuStrip();
         readonly Timer _scanTimer = new Timer();
+        readonly Timer _saveTimer = new Timer();
+        readonly HealthMemory _health = new HealthMemory(2);
+        readonly Dictionary<string, StateMemory> _history = new Dictionary<string, StateMemory>();
 
         bool _anchored;
         bool _suppress;
@@ -37,18 +50,25 @@ namespace TinySticky {
         bool _inLayout;
         bool _ready;
         bool _balloonShown;
+        bool _baseline;
         Board _board;
         NotifyIcon _tray;
-        Bitmap _iconBitmap;
         Icon _icon;
+        Icon _trayIcon;
+        Color _iconStatus;
+        bool _iconStatusSet;
         Font _titleFont;
         Font _bodyFont;
         Font _boldFont;
         Font _smallFont;
+        Font _smallBoldFont;
         int _headerHeight;
         int _footerHeight;
         int _fontKey = -1;
         float _factor = 1f;
+        int _scroll;
+        int _maxScroll;
+        Rectangle _contentBounds;
         Rectangle _titleBounds;
         Rectangle _noteBounds;
         string _note = "";
@@ -58,6 +78,8 @@ namespace TinySticky {
         bool _pressTitle;
         bool _showAllUnknown;
         bool _growUnknown;
+        int _heightBeforeGrow = -1;
+        bool _sizedBeforeGrow;
         string _editingKey;
         TextBox _editor;
         Color Paper;
@@ -66,9 +88,10 @@ namespace TinySticky {
         Color Muted;
         Color Line;
 
-        internal StickyForm(WindowSettings settings, bool persist) {
+        internal StickyForm(WindowSettings settings, bool persist, string note = null) {
             _settings = settings ?? WindowSettings.CreateDefault();
             _persist = persist;
+            _fixedNote = note != null;
             _anchored = !_settings.hasPosition;
             _collapsed = _settings.collapsed;
             AutoScaleMode = AutoScaleMode.None;
@@ -83,32 +106,35 @@ namespace TinySticky {
             Text = "Tiny";
             ClientSize = new Size(480, 360);
             if (_settings.hasPosition) Location = new Point(_settings.x, _settings.y);
-            _note = SharedNote.Load();
+            _note = _fixedNote ? SharedNote.Clean(note) : SharedNote.Load();
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
             UpdateStyles();
             _menu.Opening += delegate { RebuildMenu(); };
             if (_persist) {
                 EnsureChrome();
                 _tray = new NotifyIcon();
-                _tray.Icon = _icon;
+                _tray.Icon = _trayIcon;
                 _tray.Visible = true;
                 _tray.Text = "Tiny 服务便利贴";
                 _tray.ContextMenuStrip = _menu;
                 _tray.DoubleClick += delegate { ToggleCollapsed(); };
                 _scanTimer.Interval = 5000;
                 _scanTimer.Tick += delegate { StartScan(); };
+                _saveTimer.Interval = 600;
+                _saveTimer.Tick += delegate { Persist(); };
             }
         }
 
         internal void SetBoard(Board board) {
+            if (_persist) TrackStates(board);
             _board = board;
-            if (!_editingNote) _note = SharedNote.Load();
+            if (!_editingNote && !_fixedNote) _note = SharedNote.Load();
             if (!IsHandleCreated) {
                 IntPtr handle = Handle;
                 if (handle == IntPtr.Zero) return;
             }
             Relayout();
-            UpdateTrayTip();
+            UpdateTray();
         }
 
         internal void Render(Graphics graphics) {
@@ -128,12 +154,14 @@ namespace TinySticky {
                 if (_footerHeight > 0)
                     graphics.DrawLine(pen, 0, height - _footerHeight, width, height - _footerHeight);
             }
-            if (_footerHeight > 0 && _smallFont != null) {
-                var hint = new Rectangle(Ui(18), height - _footerHeight, Math.Max(1, width - Ui(64)), _footerHeight);
-                TextRenderer.DrawText(graphics, "拖动标题移动 · 拖边缘改大小 · 双击收起", _smallFont, hint, Ink,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
-                    TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+            DrawLayer(graphics, Layer.Header);
+            if (_contentBounds.Width > 0 && _contentBounds.Height > 0) {
+                graphics.SetClip(_contentBounds);
+                DrawLayer(graphics, Layer.Content);
+                graphics.ResetClip();
+                DrawScrollbar(graphics, width);
             }
+            DrawLayer(graphics, Layer.Footer);
             int grip = Math.Max(4, Ui(5));
             using (var pen = new Pen(Muted, Math.Max(1, Ui(1)))) {
                 for (int i = 1; i <= 3; i++) {
@@ -141,12 +169,42 @@ namespace TinySticky {
                     graphics.DrawLine(pen, width - offset - Ui(4), height - Ui(6), width - Ui(6), height - offset - Ui(4));
                 }
             }
-            foreach (DrawDot dot in _dots) {
-                using (var brush = new SolidBrush(dot.Color))
-                    graphics.FillEllipse(brush, dot.Bounds);
+        }
+
+        void DrawLayer(Graphics graphics, Layer layer) {
+            foreach (DrawOp op in _ops) {
+                if (op.Layer != layer) continue;
+                switch (op.Kind) {
+                    case OpKind.Text:
+                        TextRenderer.DrawText(graphics, op.Text, op.Font, op.Bounds, op.Color,
+                            op.Flags | TextFormatFlags.PreserveGraphicsClipping);
+                        break;
+                    case OpKind.Dot:
+                        using (var brush = new SolidBrush(op.Color))
+                            graphics.FillEllipse(brush, op.Bounds);
+                        break;
+                    case OpKind.Box:
+                        FillBox(graphics, op.Bounds, op.Radius, op.Color, op.Border);
+                        break;
+                    case OpKind.Line:
+                        using (var pen = new Pen(op.Color))
+                            graphics.DrawLine(pen, op.Bounds.Left, op.Bounds.Top, op.Bounds.Right, op.Bounds.Top);
+                        break;
+                }
             }
-            foreach (DrawText item in _texts)
-                TextRenderer.DrawText(graphics, item.Text, item.Font, item.Bounds, item.Color, item.Flags);
+        }
+
+        void DrawScrollbar(Graphics graphics, int width) {
+            if (_maxScroll <= 0) return;
+            int view = _contentBounds.Height;
+            int track = view - Ui(8);
+            if (track <= Ui(16)) return;
+            int thumb = Math.Max(Ui(24), (int)((long)track * view / (view + _maxScroll)));
+            if (thumb > track) thumb = track;
+            int top = _contentBounds.Top + Ui(4) + (int)((long)(track - thumb) * _scroll / _maxScroll);
+            int thumbW = Math.Max(4, Ui(5));
+            var bounds = new Rectangle(width - Ui(5) - thumbW, top, thumbW, thumb);
+            FillBox(graphics, bounds, thumbW / 2, Color.FromArgb(190, Muted), Color.Empty);
         }
 
         protected override CreateParams CreateParams {
@@ -200,7 +258,10 @@ namespace TinySticky {
             }
             _settings.hasSize = true;
             _settings.width = ClientSize.Width;
-            if (!_collapsed) _settings.height = ClientSize.Height;
+            if (!_collapsed) {
+                _settings.height = ClientSize.Height;
+                _heightBeforeGrow = -1;
+            }
             Relayout();
         }
 
@@ -242,7 +303,15 @@ namespace TinySticky {
             Relayout();
         }
 
+        protected override void OnDeactivate(EventArgs e) {
+            base.OnDeactivate(e);
+            CancelEdit();
+            CancelNote();
+        }
+
         protected override void OnMouseDown(MouseEventArgs e) {
+            CancelEdit();
+            CancelNote();
             if (e.Button == MouseButtons.Left) {
                 _pressAt = e.Location;
                 _pressTitle = _titleBounds.Contains(e.Location);
@@ -280,6 +349,17 @@ namespace TinySticky {
             base.OnMouseDoubleClick(e);
         }
 
+        protected override void OnMouseWheel(MouseEventArgs e) {
+            base.OnMouseWheel(e);
+            if (_collapsed || _maxScroll <= 0) return;
+            int step = Ui(32) * 3;
+            int next = Math.Max(0, Math.Min(_maxScroll, _scroll - e.Delta * step / 120));
+            if (next == _scroll) return;
+            _scroll = next;
+            CancelEdit();
+            Relayout();
+        }
+
         protected override void OnLocationChanged(EventArgs e) {
             base.OnLocationChanged(e);
             if (_suppress || !_ready || !_persist) return;
@@ -287,11 +367,13 @@ namespace TinySticky {
             _settings.hasPosition = true;
             _settings.x = Left;
             _settings.y = Top;
-            SettingsStore.Save(_settings);
+            _saveTimer.Stop();
+            _saveTimer.Start();
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e) {
             _scanTimer.Stop();
+            if (_ready) Persist();
             if (_tray != null) {
                 _tray.Visible = false;
                 _tray.Dispose();
@@ -303,10 +385,11 @@ namespace TinySticky {
         protected override void Dispose(bool disposing) {
             if (disposing) {
                 _scanTimer.Dispose();
+                _saveTimer.Dispose();
                 _menu.Dispose();
                 DisposeFonts();
-                try { if (_icon != null) _icon.Dispose(); } catch { }
-                if (_iconBitmap != null) _iconBitmap.Dispose();
+                if (_icon != null) _icon.Dispose();
+                if (_trayIcon != null) _trayIcon.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -317,7 +400,7 @@ namespace TinySticky {
             System.Threading.Tasks.Task.Run(delegate {
                 Board board;
                 try {
-                    board = BoardBuilder.Build();
+                    board = BoardBuilder.Build(_health);
                 } catch (Exception ex) {
                     Program.Log(ex);
                     board = new Board();
@@ -341,90 +424,7 @@ namespace TinySticky {
             if (_inLayout) return;
             _inLayout = true;
             try {
-                _hits.Clear();
-                int width = TargetWidth();
-                _factor = width / (float)Math.Max(1, Scale(480));
-                if (_factor < 0.55f) _factor = 0.55f;
-                if (_factor > 2.4f) _factor = 2.4f;
-                EnsureFonts();
-                _texts.Clear();
-                _dots.Clear();
-                int pad = Ui(18);
-                int titleH = Math.Max(_titleFont.Height, Ui(28));
-                int bodyH = Math.Max(_bodyFont.Height, Ui(22));
-                int smallH = Math.Max(_smallFont.Height, Ui(18));
-                int row = bodyH + Ui(6);
-                int noteH = Math.Max(_bodyFont.Height, Ui(24));
-                int header = Ui(8) + titleH + Ui(4) + noteH + Ui(8);
-                _headerHeight = header;
-                _footerHeight = _collapsed ? 0 : Math.Max(smallH + Ui(14), Ui(36));
-                int edge = Ui(10);
-                int titleRow = Math.Max(1, Ui(8) + titleH);
-                _titleBounds = new Rectangle(edge, edge, Math.Max(1, width - edge * 2), Math.Max(1, titleRow - edge));
-                _noteBounds = new Rectangle(pad, Ui(8) + titleH + Ui(2), Math.Max(1, width - pad * 2), noteH);
-
-                AddText("Tiny", _titleFont, Ink, new Rectangle(pad, Ui(8), width - pad * 2 - Ui(120), titleH), LeftText);
-                string clock = _board == null ? "检测中" : _board.ScannedAt.ToString("HH:mm:ss");
-                AddText(clock, _smallFont, Muted, new Rectangle(width - pad - Ui(110), Ui(10), Ui(110), smallH), RightText);
-                string noteText;
-                Color noteColor;
-                Font noteFont;
-                if (!string.IsNullOrEmpty(_note)) {
-                    noteText = _note;
-                    noteColor = Ink;
-                    noteFont = _boldFont;
-                } else if (_collapsed) {
-                    noteText = Summary(_board);
-                    noteColor = Muted;
-                    noteFont = _smallFont;
-                } else {
-                    noteText = "双击写提醒";
-                    noteColor = Muted;
-                    noteFont = _smallFont;
-                }
-                AddText(noteText, noteFont, noteColor, _noteBounds, LeftText);
-
-                int y = header + Scale(8);
-                if (!_collapsed) {
-                    if (_board != null && !string.IsNullOrEmpty(_board.CatalogError)) {
-                        Size size = TextRenderer.MeasureText(_board.CatalogError, _smallFont, new Size(width - pad * 2, 0), WrapText);
-                        int errorH = Math.Max(size.Height, smallH);
-                        AddText(_board.CatalogError, _smallFont, Bad, new Rectangle(pad, y, width - pad * 2, errorH), WrapText);
-                        y += errorH + Ui(8);
-                    }
-                    if (_board == null) {
-                        AddText("正在检测本机端口…", _bodyFont, Muted, new Rectangle(pad, y, width - pad * 2, row), LeftText);
-                        y += row;
-                    } else {
-                        foreach (ServiceView service in _board.Services)
-                            y = DrawService(service, pad, y, width, row);
-                        y = DrawUnknown(pad, y, width, row, smallH);
-                    }
-                }
-
-                int needed = _collapsed ? header : y + _footerHeight;
-                int height = header;
-                if (!_collapsed) {
-                    height = _settings.hasSize ? TargetHeight() : Math.Max(header + _footerHeight, needed);
-                    if (_growUnknown && height < needed) {
-                        int max = WorkingSize().Height - Scale(24);
-                        height = max >= Scale(220) && needed > max ? max : needed;
-                        _settings.hasSize = true;
-                        _settings.width = width;
-                        _settings.height = height;
-                    }
-                    if (!_settings.hasSize) {
-                        int max = WorkingSize().Height - Scale(24);
-                        if (max >= Scale(220) && height > max) height = max;
-                    }
-                }
-                _growUnknown = false;
-                Size minimum = new Size(Scale(300), _collapsed ? Math.Max(1, header) : Scale(220));
-                if (MinimumSize != minimum) MinimumSize = minimum;
-                if (ClientSize.Width != width || ClientSize.Height != height)
-                    ClientSize = new Size(width, height);
-                if (_ready && _persist && _anchored) PlaceBottomRight();
-                else if (_ready && _persist) KeepFullyVisible();
+                if (!LayoutPass()) LayoutPass();
                 PlaceEditor();
                 PlaceNoteEditor();
                 Invalidate();
@@ -433,88 +433,311 @@ namespace TinySticky {
             }
         }
 
-        int DrawService(ServiceView service, int pad, int y, int width, int row) {
-            Color stateColor = ColorFor(service.State);
-            int dot = Ui(10);
-            _dots.Add(new DrawDot { Color = stateColor, Bounds = new Rectangle(pad, y + Math.Max(0, (row - dot) / 2), dot, dot) });
-            int nameX = pad + Ui(18);
-            int stateW = Ui(210);
-            AddText(service.Name ?? "", _boldFont, Ink, new Rectangle(nameX, y, width - nameX - pad - stateW, row), LeftText);
-            AddText(StateLabel(service), _bodyFont, stateColor, new Rectangle(width - pad - stateW, y, stateW, row), RightText);
-            y += row;
+        // Returns false when the scroll offset had to be pulled back, so the caller lays out once more.
+        bool LayoutPass() {
+            _hits.Clear();
+            _ops.Clear();
+            int width = TargetWidth();
+            float factor = width / (float)Math.Max(1, Scale(480));
+            if (factor < 0.55f) factor = 0.55f;
+            if (factor > 2.4f) factor = 2.4f;
+            _factor = (float)Math.Round(factor * 20f) / 20f;
+            EnsureFonts();
+            int pad = Ui(18);
+            int titleH = Math.Max(_titleFont.Height, Ui(28));
+            int bodyH = Math.Max(_bodyFont.Height, Ui(22));
+            int smallH = Math.Max(_smallFont.Height, Ui(18));
+            int row = bodyH + Ui(6);
+            int noteH = Math.Max(_bodyFont.Height, Ui(24));
+            int header = Ui(8) + titleH + Ui(4) + noteH + Ui(8);
+            _headerHeight = header;
+            _footerHeight = _collapsed ? 0 : smallH + Ui(10);
+            int edge = Ui(10);
+            int titleRow = Math.Max(1, Ui(8) + titleH);
+            _titleBounds = new Rectangle(edge, edge, Math.Max(1, width - edge * 2), Math.Max(1, titleRow - edge));
+            _noteBounds = new Rectangle(pad, Ui(8) + titleH + Ui(2), Math.Max(1, width - pad * 2), noteH);
+            AddHeader(width, pad, titleH);
 
-            int x = pad;
-            int chipY = y;
-            int lineH = row;
-            int limit = width - pad;
-            foreach (PortView port in service.Ports) {
-                string text = ChipText(port);
-                Size measured = TextRenderer.MeasureText(text, _bodyFont, new Size(int.MaxValue, lineH), LeftText);
-                int chipW = measured.Width + Ui(8);
-                if (x > pad && x + chipW > limit) {
-                    x = pad;
-                    chipY += lineH;
+            int y = header + Ui(10) - _scroll;
+            if (!_collapsed) {
+                if (_board != null && !string.IsNullOrEmpty(_board.CatalogError)) {
+                    Size size = TextRenderer.MeasureText(_board.CatalogError, _smallFont, new Size(width - pad * 2, 0), WrapText);
+                    int errorH = Math.Max(size.Height, smallH);
+                    AddText(Layer.Content, _board.CatalogError, _smallFont, Bad, new Rectangle(pad, y, width - pad * 2, errorH), WrapText);
+                    y += errorH + Ui(8);
                 }
-                AddText(text, _bodyFont, port.Listening ? Ink : Bad, new Rectangle(x, chipY, chipW, lineH), LeftText);
-                x += chipW + Ui(8);
+                if (_board == null) {
+                    AddText(Layer.Content, "正在检测本机端口…", _bodyFont, Muted, new Rectangle(pad, y, width - pad * 2, row), LeftText);
+                    y += row;
+                } else {
+                    foreach (ServiceView service in Ordered(_board.Services))
+                        y = DrawService(service, pad, y, width, row);
+                    y = DrawUnknown(pad, y, width, smallH);
+                }
             }
-            return chipY + lineH + Ui(8);
+
+            int contentEnd = y + _scroll + Ui(4);
+            int needed = _collapsed ? header : contentEnd + _footerHeight;
+            int height = header;
+            if (!_collapsed) {
+                height = _settings.hasSize ? TargetHeight() : Math.Max(header + _footerHeight, needed);
+                if (_growUnknown && height < needed) {
+                    int max = WorkingSize().Height - Scale(24);
+                    height = max >= Scale(220) && needed > max ? max : needed;
+                    _settings.hasSize = true;
+                    _settings.width = width;
+                    _settings.height = height;
+                }
+                if (!_settings.hasSize) {
+                    int max = WorkingSize().Height - Scale(24);
+                    if (max >= Scale(220) && height > max) height = max;
+                }
+            }
+            _growUnknown = false;
+            Size minimum = new Size(Scale(300), _collapsed ? Math.Max(1, header) : Scale(220));
+            if (MinimumSize != minimum) MinimumSize = minimum;
+            if (ClientSize.Width != width || ClientSize.Height != height)
+                ClientSize = new Size(width, height);
+            if (_ready && _persist && _anchored) PlaceBottomRight();
+            else if (_ready && _persist) KeepFullyVisible();
+
+            height = ClientSize.Height;
+            int viewBottom = height - _footerHeight;
+            _contentBounds = _collapsed
+                ? Rectangle.Empty
+                : new Rectangle(1, header, Math.Max(0, width - 2), Math.Max(0, viewBottom - header));
+            _maxScroll = _collapsed ? 0 : Math.Max(0, contentEnd - viewBottom);
+            if (_scroll > _maxScroll) {
+                _scroll = _maxScroll;
+                return false;
+            }
+            if (!_collapsed) AddFooter(width, height);
+            return true;
         }
 
-        int DrawUnknown(int pad, int y, int width, int row, int smallH) {
-            List<UnknownGroup> groups = GroupUnknown(_board.Unknown);
-            if (groups.Count == 0) return y;
-            AddText("未登记", _boldFont, Muted, new Rectangle(pad, y, width - pad * 2 - Ui(180), row), LeftText);
-            AddText("点击改名，回车保存", _smallFont, Muted, new Rectangle(width - pad - Ui(180), y, Ui(180), row), RightText);
-            y += row;
-            int shown = _showAllUnknown ? groups.Count : Math.Min(6, groups.Count);
-            for (int i = 0; i < shown; i++) {
-                UnknownGroup group = groups[i];
-                string who = group.Name.StartsWith("pid ") ? "进程 " + group.Name.Substring(4) : group.Name;
-                string ports = group.PortText();
-                if (group.LoopbackOnly) ports += "  仅本机";
-                int nameW = TextRenderer.MeasureText(who, _bodyFont, new Size(int.MaxValue, row), LeftText).Width + Ui(12);
-                int maxName = Math.Max(Ui(80), (width - pad * 2) / 2);
-                if (nameW > maxName) nameW = maxName;
-                var rowBounds = new Rectangle(pad, y, width - pad * 2, row);
-                var nameBounds = new Rectangle(pad, y, Math.Max(nameW, Ui(140)), row);
-                AddText(who, _bodyFont, Ink, new Rectangle(pad, y, nameW, row), LeftText);
-                AddText(ports, _bodyFont, Ink, new Rectangle(pad + nameW, y, width - pad * 2 - nameW, row), LeftText);
-                _hits.Add(new RowHit { Kind = "edit", Bounds = rowBounds, EditorBounds = nameBounds, Group = group });
-                y += row;
+        void AddHeader(int width, int pad, int titleH) {
+            int top = Ui(8);
+            int titleW = Measure("Tiny", _titleFont).Width + Ui(2);
+            AddText(Layer.Header, "Tiny", _titleFont, Ink, new Rectangle(pad, top, titleW, titleH), LeftText);
+            int clockW = Ui(84);
+            string clock = _board == null ? "" : _board.ScannedAt.ToString("HH:mm:ss");
+            AddText(Layer.Header, clock, _smallFont, Muted, new Rectangle(width - pad - clockW, top, clockW, titleH), RightText);
+
+            string status;
+            Color color;
+            Overall(_board, out status, out color);
+            int dot = Ui(8);
+            int inner = Ui(9);
+            int pillH = Math.Max(_smallBoldFont.Height, Ui(18)) + Ui(4);
+            int pillX = pad + titleW + Ui(10);
+            int pillW = inner + dot + Ui(6) + Measure(status, _smallBoldFont).Width + inner;
+            int room = width - pad - clockW - Ui(8) - pillX;
+            if (pillW > room) pillW = room;
+            if (pillW >= inner * 2 + dot + Ui(20)) {
+                int pillY = top + (titleH - pillH) / 2;
+                AddBox(Layer.Header, new Rectangle(pillX, pillY, pillW, pillH), Blend(color, Paper, 0.14f), Blend(color, Paper, 0.35f), pillH / 2);
+                AddDot(Layer.Header, color, new Rectangle(pillX + inner, pillY + (pillH - dot) / 2, dot, dot));
+                int textX = pillX + inner + dot + Ui(6);
+                AddText(Layer.Header, status, _smallBoldFont, color,
+                    new Rectangle(textX, pillY, Math.Max(1, pillX + pillW - inner + Ui(2) - textX), pillH), LeftText);
             }
-            int rest = groups.Count - shown;
-            if (rest > 0 || (_showAllUnknown && groups.Count > 6)) {
-                string more = _showAllUnknown ? "收起" : "还有 " + rest + " 个进程";
-                var moreBounds = new Rectangle(pad, y, width - pad * 2, smallH);
-                AddText(more, _smallFont, Muted, moreBounds, LeftText);
+
+            string noteText;
+            Color noteColor;
+            Font noteFont;
+            if (!string.IsNullOrEmpty(_note)) {
+                noteText = _note;
+                noteColor = Ink;
+                noteFont = _boldFont;
+            } else if (_collapsed) {
+                noteText = Summary(_board);
+                noteColor = Muted;
+                noteFont = _smallFont;
+            } else {
+                noteText = "双击写提醒";
+                noteColor = Muted;
+                noteFont = _smallFont;
+            }
+            AddText(Layer.Header, noteText, noteFont, noteColor, _noteBounds, LeftText);
+        }
+
+        void AddFooter(int width, int height) {
+            if (_board == null) return;
+            string source = string.IsNullOrEmpty(_board.CatalogPath) ? "内置清单" : _board.CatalogPath;
+            var bounds = new Rectangle(Ui(18), height - _footerHeight, Math.Max(1, width - Ui(18) - Ui(36)), _footerHeight);
+            AddText(Layer.Footer, "清单  " + source, _smallFont, Muted, bounds, PathText);
+        }
+
+        int DrawService(ServiceView service, int pad, int y, int width, int row) {
+            bool ok = service.State == RunState.Up;
+            Color stateColor = ColorFor(service.State);
+            int tintAt = _ops.Count;
+            int top = y;
+            int dot = Ui(10);
+            AddDot(Layer.Content, stateColor, new Rectangle(pad, y + Math.Max(0, (row - dot) / 2), dot, dot));
+            int nameX = pad + Ui(18);
+            string state = StateLabel(service, true);
+            int stateW = Math.Min(Measure(state, _bodyFont).Width + Ui(4), Math.Max(Ui(60), (width - nameX - pad) / 2));
+            int stateX = width - pad - stateW;
+            int nameW = Math.Min(Measure(service.Name, _boldFont).Width + Ui(2), Math.Max(Ui(40), stateX - Ui(10) - nameX));
+            AddText(Layer.Content, service.Name ?? "", _boldFont, Ink, new Rectangle(nameX, y, nameW, row), LeftText);
+            AddText(Layer.Content, state, _bodyFont, stateColor, new Rectangle(stateX, y, stateW, row), RightText);
+
+            int chipH = Math.Max(_smallFont.Height, Ui(18)) + Ui(4);
+            int lineY = y;
+            int x = nameX + nameW + Ui(10);
+            int limit = stateX - Ui(10);
+            bool firstLine = true;
+            if (service.Ports.Count == 0 && !string.IsNullOrEmpty(service.Process)) {
+                lineY += row;
+                AddText(Layer.Content, "进程 " + service.Process + " 没有在监听", _smallFont, Muted,
+                    new Rectangle(nameX, lineY, Math.Max(1, width - pad - nameX), row), LeftText);
+            }
+            foreach (PortView port in service.Ports) {
+                int chipW = ChipWidth(port);
+                if (x + chipW > limit && (firstLine || x > nameX)) {
+                    lineY += row;
+                    x = nameX;
+                    limit = width - pad;
+                    firstLine = false;
+                }
+                if (chipW > limit - x) chipW = Math.Max(Ui(40), limit - x);
+                DrawChip(port, new Rectangle(x, lineY + (row - chipH) / 2, chipW, chipH));
+                x += chipW + Ui(6);
+            }
+            int bottom = lineY + row;
+            if (!ok) {
+                var tint = new Rectangle(pad - Ui(8), top - Ui(3), width - pad * 2 + Ui(16), bottom - top + Ui(6));
+                _ops.Insert(tintAt, Box(Layer.Content, tint, Blend(stateColor, Paper, 0.09f), Blend(stateColor, Paper, 0.28f), Ui(6)));
+            }
+            return bottom + Ui(8);
+        }
+
+        int ChipWidth(PortView port) {
+            int width = Ui(8) + Measure(port.Port.ToString(), _smallBoldFont).Width + Ui(8);
+            string label = ChipLabel(port);
+            if (label.Length > 0) width += Ui(3) + Measure(label, _smallFont).Width;
+            return width;
+        }
+
+        void DrawChip(PortView port, Rectangle bounds) {
+            bool up = port.Listening;
+            Color fill = up ? Blend(Band, Paper, 0.55f) : Blend(Bad, Paper, 0.12f);
+            Color border = up ? Line : Blend(Bad, Paper, 0.45f);
+            AddBox(Layer.Content, bounds, fill, border, bounds.Height / 2);
+            string number = port.Port.ToString();
+            int x = bounds.X + Ui(8);
+            int numberW = Measure(number, _smallBoldFont).Width;
+            AddText(Layer.Content, number, _smallBoldFont, up ? Ink : Bad, new Rectangle(x, bounds.Y, numberW + Ui(1), bounds.Height), LeftText);
+            string label = ChipLabel(port);
+            if (label.Length == 0) return;
+            x += numberW + Ui(3);
+            AddText(Layer.Content, label, _smallFont, up ? Muted : Bad,
+                new Rectangle(x, bounds.Y, Math.Max(1, bounds.Right - Ui(6) - x), bounds.Height), LeftText);
+        }
+
+        static string ChipLabel(PortView port) {
+            string label = port.Label ?? "";
+            if (!port.Listening) label = label.Length > 0 ? label + " 未监听" : "未监听";
+            return label;
+        }
+
+        int DrawUnknown(int pad, int y, int width, int smallH) {
+            List<UnknownGroup> groups = _board.UnknownGroups;
+            if (groups.Count == 0) return y;
+            int line = smallH + Ui(8);
+            AddLine(Layer.Content, Line, pad, width - pad, y + Ui(2));
+            y += Ui(10);
+            AddText(Layer.Content, "未登记", _smallBoldFont, Muted, new Rectangle(pad, y, width / 2 - pad, line), LeftText);
+            AddText(Layer.Content, "点击改名，回车保存", _smallFont, Muted, new Rectangle(width / 2, y, width / 2 - pad, line), RightText);
+            y += line;
+
+            int folded = Math.Min(UnknownPreview, groups.Count(group => !group.LoopbackOnly));
+            List<UnknownGroup> shown = _showAllUnknown
+                ? groups
+                : groups.Where(group => !group.LoopbackOnly).Take(UnknownPreview).ToList();
+            foreach (UnknownGroup group in shown) {
+                string who = group.Name.StartsWith("pid ") ? "进程 " + group.Name.Substring(4) : group.Name;
+                int nameW = Math.Min(Measure(who, _smallBoldFont).Width + Ui(12), Math.Max(Ui(80), (width - pad * 2) / 2));
+                AddText(Layer.Content, who, _smallBoldFont, Ink, new Rectangle(pad, y, nameW, line), LeftText);
+                int x = pad + nameW;
+                int tagW = group.LoopbackOnly ? Measure("仅本机", _smallFont).Width + Ui(14) : 0;
+                string ports = group.PortText();
+                int portsW = Math.Min(Measure(ports, _smallFont).Width + Ui(2), Math.Max(Ui(30), width - pad - x - (tagW > 0 ? tagW + Ui(8) : 0)));
+                AddText(Layer.Content, ports, _smallFont, Muted, new Rectangle(x, y, portsW, line), LeftText);
+                if (tagW > 0) {
+                    int tagH = smallH + Ui(2);
+                    var tag = new Rectangle(x + portsW + Ui(8), y + (line - tagH) / 2, tagW, tagH);
+                    AddBox(Layer.Content, tag, Color.Empty, Line, tagH / 2);
+                    AddText(Layer.Content, "仅本机", _smallFont, Muted, tag, CenterText);
+                }
+                var rowBounds = new Rectangle(pad, y, width - pad * 2, line);
+                var editorBounds = new Rectangle(pad, y, Math.Max(nameW, Ui(140)), line);
+                _hits.Add(new RowHit { Kind = "edit", Bounds = rowBounds, EditorBounds = editorBounds, Group = group });
+                y += line;
+            }
+
+            if (groups.Count > folded) {
+                string more;
+                if (_showAllUnknown) {
+                    more = "收起";
+                } else {
+                    int rest = groups.Count - shown.Count;
+                    int local = groups.Count(group => group.LoopbackOnly);
+                    if (local == rest) more = "另有 " + rest + " 个程序只监听本机";
+                    else if (local == 0) more = "还有 " + rest + " 个程序";
+                    else more = "还有 " + rest + " 个程序，其中 " + local + " 个只监听本机";
+                }
+                var moreBounds = new Rectangle(pad, y, Math.Min(width - pad * 2, Measure(more, _smallFont).Width + Ui(24)), line);
+                AddText(Layer.Content, more, _smallFont, Muted, moreBounds, LeftText);
                 _hits.Add(new RowHit { Kind = "more", Bounds = moreBounds });
-                y += smallH + Ui(4);
+                y += line;
             }
             return y;
         }
 
-        static List<UnknownGroup> GroupUnknown(List<UnknownView> items) {
-            var groups = new List<UnknownGroup>();
-            foreach (UnknownView item in items) {
-                string name = string.IsNullOrEmpty(item.ProcessName) ? "pid " + item.Pid : item.ProcessName;
-                UnknownGroup group = null;
-                foreach (UnknownGroup existing in groups) {
-                    if (existing.Name == name) {
-                        group = existing;
-                        break;
+        static List<ServiceView> Ordered(List<ServiceView> services) {
+            return services.Where(service => service.State != RunState.Up)
+                .Concat(services.Where(service => service.State == RunState.Up))
+                .ToList();
+        }
+
+        void TrackStates(Board board) {
+            if (board == null || board.ScanFailed) return;
+            var changes = new List<string>();
+            bool worse = false;
+            var seen = new HashSet<string>();
+            foreach (ServiceView service in board.Services) {
+                string key = service.Name ?? "";
+                if (!seen.Add(key)) continue;
+                StateMemory memory;
+                if (!_history.TryGetValue(key, out memory)) {
+                    _history[key] = new StateMemory { State = service.State };
+                    continue;
+                }
+                if (memory.State != service.State) {
+                    if (service.State == RunState.Up) {
+                        changes.Add(service.Name + " 恢复正常");
+                    } else {
+                        changes.Add(service.Name + " " + StateLabel(service, false));
+                        worse = true;
                     }
+                    memory.State = service.State;
+                    memory.Since = board.ScannedAt;
                 }
-                if (group == null) {
-                    group = new UnknownGroup();
-                    group.Name = name;
-                    group.LoopbackOnly = true;
-                    groups.Add(group);
-                }
-                group.Ports.Add(item.Port);
-                if (!item.LoopbackOnly) group.LoopbackOnly = false;
+                service.Since = memory.Since;
             }
-            return groups;
+            foreach (string gone in _history.Keys.Where(key => !seen.Contains(key)).ToList())
+                _history.Remove(gone);
+            if (_baseline && changes.Count > 0) Notify(changes, worse, board.ScannedAt);
+            _baseline = true;
+        }
+
+        void Notify(List<string> changes, bool worse, DateTime at) {
+            if (_tray == null) return;
+            string title = changes.Count == 1 ? changes[0] : changes.Count + " 个服务状态变了";
+            string text = changes.Count == 1 ? at.ToString("HH:mm:ss") + " 检测到" : string.Join("\n", changes);
+            _tray.ShowBalloonTip(5000, title, text, worse ? ToolTipIcon.Warning : ToolTipIcon.Info);
         }
 
         void RebuildMenu() {
@@ -565,11 +788,17 @@ namespace TinySticky {
 
             string source = _board == null || string.IsNullOrEmpty(_board.CatalogPath) ? "内置清单" : _board.CatalogPath;
             if (source.Length > 52) source = "…" + source.Substring(source.Length - 48);
-            var info = new ToolStripMenuItem("清单：" + source);
-            info.Enabled = false;
             _menu.Items.Add(new ToolStripSeparator());
-            _menu.Items.Add(info);
+            _menu.Items.Add(Note("清单：" + source));
+            _menu.Items.Add(Note("拖标题移动 · 拖边缘改大小 · 双击标题收起 · 滚轮翻看"));
+            _menu.Items.Add(Note("版本 " + BuildInfo.Version));
             _menu.Items.Add(Item("退出", delegate { Close(); }));
+        }
+
+        static ToolStripMenuItem Note(string text) {
+            var item = new ToolStripMenuItem(text);
+            item.Enabled = false;
+            return item;
         }
 
         ToolStripMenuItem Item(string text, Action action) {
@@ -611,7 +840,7 @@ namespace TinySticky {
                 _noteEditor.ForeColor = Ink;
             }
             Persist();
-            Invalidate();
+            Relayout();
         }
 
         void SetOpacity(double value) {
@@ -705,21 +934,47 @@ namespace TinySticky {
 
         void Persist() {
             if (!_persist) return;
+            _saveTimer.Stop();
             SettingsStore.Save(_settings);
         }
 
-        void UpdateTrayTip() {
+        void UpdateTray() {
             if (_tray == null || _board == null) return;
-            int up = 0;
-            int bad = 0;
-            foreach (ServiceView service in _board.Services) {
-                if (service.State == RunState.Up) up++;
-                else bad++;
-            }
-            string text = "正常 " + up + "，异常 " + bad;
-            if (_board.Unknown.Count > 0) text += "，未登记 " + _board.Unknown.Count;
+            int up;
+            int bad;
+            Count(_board, out up, out bad);
+            string text = _board.ScanFailed ? "端口扫描失败" : "正常 " + up + "，异常 " + bad;
+            if (_board.UnknownGroups.Count > 0) text += "，未登记 " + _board.UnknownGroups.Count;
             if (text.Length > 63) text = text.Substring(0, 63);
             _tray.Text = text;
+
+            Color status = Color.Empty;
+            if (_board.ScanFailed || _board.Services.Count > 0) {
+                string label;
+                Overall(_board, out label, out status);
+            }
+            if (_iconStatusSet && status == _iconStatus) return;
+            _iconStatusSet = true;
+            _iconStatus = status;
+            ApplyIcons(status);
+        }
+
+        void EnsureChrome() {
+            if (_icon != null) return;
+            ApplyIcons(Color.Empty);
+        }
+
+        void ApplyIcons(Color status) {
+            Icon window = IconArt.MakeIcon(32, status);
+            Icon tray = IconArt.MakeIcon(Math.Max(16, SystemInformation.SmallIconSize.Width), status);
+            Icon oldWindow = _icon;
+            Icon oldTray = _trayIcon;
+            _icon = window;
+            _trayIcon = tray;
+            Icon = window;
+            if (_tray != null) _tray.Icon = tray;
+            if (oldWindow != null) oldWindow.Dispose();
+            if (oldTray != null) oldTray.Dispose();
         }
 
         void EnsureFonts() {
@@ -727,11 +982,12 @@ namespace TinySticky {
             if (_titleFont != null && _fontKey == key) return;
             DisposeFonts();
             _fontKey = key;
-            _titleFont = MakeFont(26f * _factor, FontStyle.Bold);
+            _titleFont = MakeFont(24f * _factor, FontStyle.Bold);
             _bodyFont = MakeFont(18f * _factor, FontStyle.Regular);
             _boldFont = MakeFont(18f * _factor, FontStyle.Bold);
             _smallFont = MakeFont(15f * _factor, FontStyle.Regular);
-            if (_editor != null) _editor.Font = _bodyFont;
+            _smallBoldFont = MakeFont(15f * _factor, FontStyle.Bold);
+            if (_editor != null) _editor.Font = _smallFont;
             if (_noteEditor != null) _noteEditor.Font = _boldFont;
         }
 
@@ -744,30 +1000,69 @@ namespace TinySticky {
             if (_bodyFont != null) _bodyFont.Dispose();
             if (_boldFont != null) _boldFont.Dispose();
             if (_smallFont != null) _smallFont.Dispose();
+            if (_smallBoldFont != null) _smallBoldFont.Dispose();
             _titleFont = null;
             _bodyFont = null;
             _boldFont = null;
             _smallFont = null;
+            _smallBoldFont = null;
         }
 
-        void EnsureChrome() {
-            if (_icon != null) return;
-            _iconBitmap = new Bitmap(32, 32, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-            using (Graphics graphics = Graphics.FromImage(_iconBitmap)) {
-                graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                graphics.Clear(Color.Transparent);
-                using (var brush = new SolidBrush(Color.FromArgb(255, 206, 92)))
-                    graphics.FillEllipse(brush, 1, 1, 30, 30);
-                using (var font = new Font("Microsoft YaHei UI", 16f, FontStyle.Bold, GraphicsUnit.Pixel))
-                    TextRenderer.DrawText(graphics, "T", font, new Rectangle(0, 6, 32, 22), Color.FromArgb(92, 58, 16),
-                        TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+        void AddText(Layer layer, string text, Font font, Color color, Rectangle bounds, TextFormatFlags flags) {
+            _ops.Add(new DrawOp { Kind = OpKind.Text, Layer = layer, Text = text ?? "", Font = font, Color = color, Bounds = bounds, Flags = flags });
+        }
+
+        void AddDot(Layer layer, Color color, Rectangle bounds) {
+            _ops.Add(new DrawOp { Kind = OpKind.Dot, Layer = layer, Color = color, Bounds = bounds });
+        }
+
+        void AddBox(Layer layer, Rectangle bounds, Color fill, Color border, int radius) {
+            _ops.Add(Box(layer, bounds, fill, border, radius));
+        }
+
+        static DrawOp Box(Layer layer, Rectangle bounds, Color fill, Color border, int radius) {
+            return new DrawOp { Kind = OpKind.Box, Layer = layer, Bounds = bounds, Color = fill, Border = border, Radius = radius };
+        }
+
+        void AddLine(Layer layer, Color color, int left, int right, int y) {
+            _ops.Add(new DrawOp { Kind = OpKind.Line, Layer = layer, Color = color, Bounds = new Rectangle(left, y, Math.Max(0, right - left), 0) });
+        }
+
+        static void FillBox(Graphics graphics, Rectangle bounds, int radius, Color fill, Color border) {
+            if (bounds.Width <= 1 || bounds.Height <= 1) return;
+            var shape = new Rectangle(bounds.X, bounds.Y, bounds.Width - 1, bounds.Height - 1);
+            using (GraphicsPath path = Rounded(shape, radius)) {
+                if (!fill.IsEmpty)
+                    using (var brush = new SolidBrush(fill)) graphics.FillPath(brush, path);
+                if (!border.IsEmpty)
+                    using (var pen = new Pen(border)) graphics.DrawPath(pen, path);
             }
-            _icon = Icon.FromHandle(_iconBitmap.GetHicon());
-            Icon = _icon;
         }
 
-        void AddText(string text, Font font, Color color, Rectangle bounds, TextFormatFlags flags) {
-            _texts.Add(new DrawText { Text = text ?? "", Font = font, Color = color, Bounds = bounds, Flags = flags });
+        static GraphicsPath Rounded(Rectangle r, int radius) {
+            var path = new GraphicsPath();
+            int d = Math.Min(radius * 2, Math.Min(r.Width, r.Height));
+            if (d <= 1) {
+                path.AddRectangle(r);
+                return path;
+            }
+            path.AddArc(r.X, r.Y, d, d, 180, 90);
+            path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        static Size Measure(string text, Font font) {
+            return TextRenderer.MeasureText(text ?? "", font, new Size(int.MaxValue, int.MaxValue), MeasureFlags);
+        }
+
+        static Color Blend(Color top, Color under, float amount) {
+            return Color.FromArgb(
+                (int)Math.Round(top.R * amount + under.R * (1 - amount)),
+                (int)Math.Round(top.G * amount + under.G * (1 - amount)),
+                (int)Math.Round(top.B * amount + under.B * (1 - amount)));
         }
 
         int Dpi {
@@ -794,48 +1089,49 @@ namespace TinySticky {
                     Paper = Color.FromArgb(232, 247, 236);
                     Band = Color.FromArgb(198, 230, 208);
                     Ink = Color.FromArgb(28, 72, 48);
-                    Muted = Color.FromArgb(78, 118, 92);
+                    Muted = Color.FromArgb(58, 96, 72);
                     Line = Color.FromArgb(168, 206, 180);
                     break;
                 case "sky":
                     Paper = Color.FromArgb(232, 244, 252);
                     Band = Color.FromArgb(198, 224, 242);
                     Ink = Color.FromArgb(24, 58, 92);
-                    Muted = Color.FromArgb(78, 110, 138);
+                    Muted = Color.FromArgb(58, 88, 116);
                     Line = Color.FromArgb(168, 198, 220);
                     break;
                 case "lilac":
                     Paper = Color.FromArgb(244, 236, 252);
                     Band = Color.FromArgb(226, 210, 242);
                     Ink = Color.FromArgb(62, 40, 92);
-                    Muted = Color.FromArgb(112, 90, 138);
+                    Muted = Color.FromArgb(92, 70, 118);
                     Line = Color.FromArgb(204, 184, 224);
                     break;
                 case "blush":
                     Paper = Color.FromArgb(255, 238, 242);
                     Band = Color.FromArgb(246, 214, 222);
                     Ink = Color.FromArgb(92, 40, 56);
-                    Muted = Color.FromArgb(150, 96, 110);
+                    Muted = Color.FromArgb(128, 72, 88);
                     Line = Color.FromArgb(228, 186, 196);
                     break;
                 case "sand":
                     Paper = Color.FromArgb(248, 246, 240);
                     Band = Color.FromArgb(232, 226, 212);
                     Ink = Color.FromArgb(58, 50, 40);
-                    Muted = Color.FromArgb(118, 106, 90);
+                    Muted = Color.FromArgb(96, 84, 68);
                     Line = Color.FromArgb(210, 200, 182);
                     break;
                 default:
                     Paper = Color.FromArgb(255, 243, 196);
                     Band = Color.FromArgb(255, 228, 140);
                     Ink = Color.FromArgb(62, 44, 22);
-                    Muted = Color.FromArgb(138, 112, 72);
+                    Muted = Color.FromArgb(112, 88, 52);
                     Line = Color.FromArgb(224, 195, 106);
                     break;
             }
         }
 
         RowHit HitAt(Point point) {
+            if (!_contentBounds.Contains(point)) return null;
             foreach (RowHit hit in _hits) {
                 if (hit.Bounds.Contains(point)) return hit;
             }
@@ -846,9 +1142,21 @@ namespace TinySticky {
             RowHit hit = HitAt(point);
             if (hit == null) return;
             if (hit.Kind == "more") {
-                _showAllUnknown = !_showAllUnknown;
-                _growUnknown = _showAllUnknown;
+                if (!_showAllUnknown) {
+                    _heightBeforeGrow = ClientSize.Height;
+                    _sizedBeforeGrow = _settings.hasSize;
+                    _showAllUnknown = true;
+                    _growUnknown = true;
+                } else {
+                    _showAllUnknown = false;
+                    if (_heightBeforeGrow > 0) {
+                        _settings.height = _heightBeforeGrow;
+                        _settings.hasSize = _sizedBeforeGrow;
+                    }
+                    _heightBeforeGrow = -1;
+                }
                 Relayout();
+                Persist();
                 return;
             }
             if (hit.Kind == "edit") BeginEdit(hit);
@@ -868,10 +1176,11 @@ namespace TinySticky {
                         CancelEdit();
                     }
                 };
+                _editor.LostFocus += delegate { CancelEdit(); };
                 Controls.Add(_editor);
             }
             _editingKey = hit.Group.Name;
-            _editor.Font = _bodyFont;
+            _editor.Font = _smallFont;
             _editor.BackColor = Paper;
             _editor.ForeColor = Ink;
             _editor.Bounds = hit.EditorBounds;
@@ -886,8 +1195,9 @@ namespace TinySticky {
             if (_editor == null || !_editor.Visible || string.IsNullOrEmpty(_editingKey)) return;
             foreach (RowHit hit in _hits) {
                 if (hit.Kind == "edit" && hit.Group != null && hit.Group.Name == _editingKey) {
+                    if (!_contentBounds.IntersectsWith(hit.EditorBounds)) break;
                     _editor.Bounds = hit.EditorBounds;
-                    _editor.Font = _bodyFont;
+                    _editor.Font = _smallFont;
                     return;
                 }
             }
@@ -910,7 +1220,7 @@ namespace TinySticky {
                 string path = _board != null ? _board.CatalogPath : null;
                 if (string.IsNullOrEmpty(path))
                     path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "services.json");
-                Catalog.Upsert(path, name, group.Ports);
+                Catalog.Upsert(path, name, group.Name, group.Ports);
             } catch (Exception ex) {
                 MessageBox.Show(this, ex.Message, "Tiny", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
@@ -920,7 +1230,7 @@ namespace TinySticky {
 
         void CancelEdit() {
             _editingKey = null;
-            if (_editor == null) return;
+            if (_editor == null || !_editor.Visible) return;
             _editor.Visible = false;
         }
 
@@ -938,6 +1248,7 @@ namespace TinySticky {
                         CancelNote();
                     }
                 };
+                _noteEditor.LostFocus += delegate { CancelNote(); };
                 Controls.Add(_noteEditor);
             }
             _editingNote = true;
@@ -977,7 +1288,7 @@ namespace TinySticky {
 
         void CancelNote() {
             _editingNote = false;
-            if (_noteEditor == null) return;
+            if (_noteEditor == null || !_noteEditor.Visible) return;
             _noteEditor.Visible = false;
         }
 
@@ -1012,22 +1323,60 @@ namespace TinySticky {
             return new Size(Math.Max(1, area.Width), Math.Max(1, area.Height));
         }
 
-        static string Summary(Board board) {
-            if (board == null) return "正在检测…";
-            if (board.ScanFailed) return "端口扫描失败";
-            int up = 0;
-            int bad = 0;
+        static void Count(Board board, out int up, out int bad) {
+            up = 0;
+            bad = 0;
             foreach (ServiceView service in board.Services) {
                 if (service.State == RunState.Up) up++;
                 else bad++;
             }
+        }
+
+        void Overall(Board board, out string text, out Color color) {
+            if (board == null) {
+                text = "检测中";
+                color = Muted;
+                return;
+            }
+            if (board.ScanFailed) {
+                text = "扫描失败";
+                color = Bad;
+                return;
+            }
+            if (board.Services.Count == 0) {
+                text = "没有登记服务";
+                color = Muted;
+                return;
+            }
+            int bad = 0;
+            bool severe = false;
+            foreach (ServiceView service in board.Services) {
+                if (service.State == RunState.Up) continue;
+                bad++;
+                if (service.State != RunState.Partial) severe = true;
+            }
+            if (bad == 0) {
+                text = "全部正常";
+                color = Good;
+                return;
+            }
+            text = bad + " 个异常";
+            color = severe ? Bad : Warn;
+        }
+
+        static string Summary(Board board) {
+            if (board == null) return "正在检测…";
+            if (board.ScanFailed) return "端口扫描失败";
+            int up;
+            int bad;
+            Count(board, out up, out bad);
             string text = up + " 个正常";
             if (bad > 0) text += " · " + bad + " 个异常";
-            if (board.Unknown.Count > 0) text += " · " + board.Unknown.Count + " 个未登记";
+            if (board.UnknownGroups.Count > 0) text += " · " + board.UnknownGroups.Count + " 个未登记";
             return text;
         }
 
-        static string StateLabel(ServiceView service) {
+        static string StateLabel(ServiceView service, bool withSince) {
             string text;
             switch (service.State) {
                 case RunState.Up: text = "正常"; break;
@@ -1038,13 +1387,10 @@ namespace TinySticky {
             }
             if (service.LocalOnly && service.State != RunState.Down && service.State != RunState.Unknown)
                 text += " · 仅本机";
-            return text;
-        }
-
-        static string ChipText(PortView port) {
-            string text = port.Port.ToString();
-            if (!string.IsNullOrEmpty(port.Label)) text += " " + port.Label;
-            if (!port.Listening) text += " 未监听";
+            if (withSince && service.Since.HasValue && service.State != RunState.Up) {
+                DateTime since = service.Since.Value;
+                text += " · " + since.ToString(since.Date == DateTime.Today ? "HH:mm" : "M-d HH:mm") + " 起";
+            }
             return text;
         }
 
@@ -1079,6 +1425,31 @@ namespace TinySticky {
         [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
         static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 
+        enum Layer {
+            Header,
+            Content,
+            Footer
+        }
+
+        enum OpKind {
+            Text,
+            Dot,
+            Box,
+            Line
+        }
+
+        sealed class DrawOp {
+            public OpKind Kind;
+            public Layer Layer;
+            public Rectangle Bounds;
+            public string Text;
+            public Font Font;
+            public Color Color;
+            public Color Border;
+            public TextFormatFlags Flags;
+            public int Radius;
+        }
+
         sealed class RowHit {
             public string Kind;
             public Rectangle Bounds;
@@ -1086,31 +1457,9 @@ namespace TinySticky {
             public UnknownGroup Group;
         }
 
-        sealed class DrawText {
-            public string Text;
-            public Font Font;
-            public Color Color;
-            public Rectangle Bounds;
-            public TextFormatFlags Flags;
-        }
-
-        sealed class DrawDot {
-            public Color Color;
-            public Rectangle Bounds;
-        }
-
-        sealed class UnknownGroup {
-            public string Name;
-            public bool LoopbackOnly;
-            public readonly List<int> Ports = new List<int>();
-
-            public string PortText() {
-                int count = Math.Min(3, Ports.Count);
-                string text = Ports[0].ToString();
-                for (int i = 1; i < count; i++) text += " · " + Ports[i];
-                if (Ports.Count > count) text += " 共 " + Ports.Count + " 个";
-                return text;
-            }
+        sealed class StateMemory {
+            public RunState State;
+            public DateTime? Since;
         }
     }
 }
