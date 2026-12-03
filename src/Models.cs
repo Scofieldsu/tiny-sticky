@@ -20,6 +20,13 @@ namespace TinySticky {
         public string health { get; set; }
         public string process { get; set; }
         public List<PortDefinition> ports { get; set; }
+        public bool? notify { get; set; }
+        public int? notifyAfter { get; set; }
+    }
+
+    internal sealed class NotifyChoice {
+        public bool On;
+        public int? After;
     }
 
     internal sealed class Listener {
@@ -43,6 +50,8 @@ namespace TinySticky {
         public RunState State;
         public bool LocalOnly;
         public DateTime? Since;
+        public bool Notify;
+        public int? NotifyAfter;
         public readonly List<PortView> Ports = new List<PortView>();
     }
 

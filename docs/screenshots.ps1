@@ -75,6 +75,8 @@ $themes = foreach ($theme in "yellow", "mint", "sky", "lilac", "blush", "sand") 
     Shot "theme-$theme" @("--collapsed", "--theme", $theme)
 }
 Compose $themes 2 (Join-Path $PSScriptRoot "themes.png")
+Compose @(Shot "notify" @("--notify")) 1 (Join-Path $PSScriptRoot "notify.png")
+Compose @(Shot "messages" @("--messages")) 1 (Join-Path $PSScriptRoot "messages.png")
 
 & $exe --write-icon (Join-Path $PSScriptRoot "icon.png") | Out-Host
 if ($LASTEXITCODE -ne 0) { throw "--write-icon exited $LASTEXITCODE" }

@@ -53,6 +53,8 @@ namespace TinySticky {
         bool _baseline;
         Board _board;
         NotifyIcon _tray;
+        Notifier _notifier;
+        NotifyForm _notifyForm;
         Icon _icon;
         Icon _trayIcon;
         Color _iconStatus;
@@ -124,6 +126,15 @@ namespace TinySticky {
                 _scanTimer.Tick += delegate { StartScan(); };
                 _saveTimer.Interval = 600;
                 _saveTimer.Tick += delegate { Persist(); };
+                _notifier = new Notifier();
+                _notifier.Failed += delegate(string title, string text) {
+                    try {
+                        BeginInvoke(new Action(delegate {
+                            if (_tray != null) _tray.ShowBalloonTip(8000, title, text, ToolTipIcon.Warning);
+                        }));
+                    } catch (InvalidOperationException) {
+                    }
+                };
             }
         }
 
@@ -132,7 +143,15 @@ namespace TinySticky {
         }
 
         internal void SetBoard(Board board) {
-            if (_persist) TrackStates(board);
+            if (_persist) {
+                TrackStates(board);
+                try {
+                    _notifier.OnBoard(board);
+                } catch (Exception ex) {
+                    Program.Log(ex);
+                }
+                if (_notifyForm != null) _notifyForm.UpdateBoard(board);
+            }
             _board = board;
             if (!_editingNote && !_fixedNote) _note = SharedNote.Load();
             if (!IsHandleCreated) {
@@ -190,7 +209,7 @@ namespace TinySticky {
                             graphics.FillEllipse(brush, op.Bounds);
                         break;
                     case OpKind.Box:
-                        FillBox(graphics, op.Bounds, op.Radius, op.Color, op.Border);
+                        Gfx.FillBox(graphics, op.Bounds, op.Radius, op.Color, op.Border);
                         break;
                     case OpKind.Line:
                         using (var pen = new Pen(op.Color))
@@ -210,7 +229,7 @@ namespace TinySticky {
             int top = _contentBounds.Top + Ui(4) + (int)((long)(track - thumb) * _scroll / _maxScroll);
             int thumbW = Math.Max(4, Ui(5));
             var bounds = new Rectangle(width - Ui(5) - thumbW, top, thumbW, thumb);
-            FillBox(graphics, bounds, thumbW / 2, Color.FromArgb(190, Muted), Color.Empty);
+            Gfx.FillBox(graphics, bounds, thumbW / 2, Color.FromArgb(190, Muted), Color.Empty);
         }
 
         protected override CreateParams CreateParams {
@@ -380,6 +399,10 @@ namespace TinySticky {
         protected override void OnFormClosed(FormClosedEventArgs e) {
             _scanTimer.Stop();
             if (_ready) Persist();
+            if (_notifier != null) {
+                _notifier.Dispose();
+                _notifier = null;
+            }
             if (_tray != null) {
                 _tray.Visible = false;
                 _tray.Dispose();
@@ -541,7 +564,7 @@ namespace TinySticky {
             if (pillW > room) pillW = room;
             if (pillW >= inner * 2 + dot + Ui(20)) {
                 int pillY = top + (titleH - pillH) / 2;
-                AddBox(Layer.Header, new Rectangle(pillX, pillY, pillW, pillH), Blend(color, Paper, 0.14f), Blend(color, Paper, 0.35f), pillH / 2);
+                AddBox(Layer.Header, new Rectangle(pillX, pillY, pillW, pillH), Gfx.Blend(color, Paper, 0.14f), Gfx.Blend(color, Paper, 0.35f), pillH / 2);
                 AddDot(Layer.Header, color, new Rectangle(pillX + inner, pillY + (pillH - dot) / 2, dot, dot));
                 int textX = pillX + inner + dot + Ui(6);
                 AddText(Layer.Header, status, _smallBoldFont, color,
@@ -614,7 +637,7 @@ namespace TinySticky {
             int bottom = lineY + row;
             if (!ok) {
                 var tint = new Rectangle(pad - Ui(8), top - Ui(3), width - pad * 2 + Ui(16), bottom - top + Ui(6));
-                _ops.Insert(tintAt, Box(Layer.Content, tint, Blend(stateColor, Paper, 0.09f), Blend(stateColor, Paper, 0.28f), Ui(6)));
+                _ops.Insert(tintAt, Box(Layer.Content, tint, Gfx.Blend(stateColor, Paper, 0.09f), Gfx.Blend(stateColor, Paper, 0.28f), Ui(6)));
             }
             return bottom + Ui(8);
         }
@@ -628,8 +651,8 @@ namespace TinySticky {
 
         void DrawChip(PortView port, Rectangle bounds) {
             bool up = port.Listening;
-            Color fill = up ? Blend(Band, Paper, 0.55f) : Blend(Bad, Paper, 0.12f);
-            Color border = up ? Line : Blend(Bad, Paper, 0.45f);
+            Color fill = up ? Gfx.Blend(Band, Paper, 0.55f) : Gfx.Blend(Bad, Paper, 0.12f);
+            Color border = up ? Line : Gfx.Blend(Bad, Paper, 0.45f);
             AddBox(Layer.Content, bounds, fill, border, bounds.Height / 2);
             string number = port.Port.ToString();
             int x = bounds.X + Ui(8);
@@ -778,6 +801,16 @@ namespace TinySticky {
 
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(Item("编辑服务清单", EditCatalog));
+            if (_notifier != null) {
+                var notify = new ToolStripMenuItem("异常通知");
+                notify.DropDownItems.Add(Item("通知设置…", ShowNotifySettings));
+                ToolStripMenuItem test = Item("发送测试通知", SendTestNotice);
+                test.Enabled = _notifier.Config.AnyChannel;
+                notify.DropDownItems.Add(test);
+                notify.DropDownItems.Add(new ToolStripSeparator());
+                notify.DropDownItems.Add(Note(_notifier.StatusText()));
+                _menu.Items.Add(notify);
+            }
             _menu.Items.Add(Item("复位到右下角", delegate {
                 _anchored = true;
                 _settings.hasPosition = false;
@@ -889,6 +922,41 @@ namespace TinySticky {
             } catch (Exception ex) {
                 MessageBox.Show(this, ex.Message, "Tiny", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
+        }
+
+        void ShowNotifySettings() {
+            if (_notifyForm != null && !_notifyForm.IsDisposed) {
+                if (_notifyForm.WindowState == FormWindowState.Minimized) _notifyForm.WindowState = FormWindowState.Normal;
+                _notifyForm.Activate();
+                return;
+            }
+            _notifier.Reload();
+            _notifyForm = new NotifyForm(_notifier.Config.Clone(), _notifier.ConfigPath, _notifier.ConfigError, _board, _notifier);
+            if (_icon != null) _notifyForm.Icon = _icon;
+            _notifyForm.Saved += delegate {
+                _notifier.Reload();
+                StartScan();
+            };
+            _notifyForm.FormClosed += delegate { _notifyForm = null; };
+            _notifyForm.Show(this);
+        }
+
+        void SendTestNotice() {
+            NotifyConfig config = _notifier.Config.Clone();
+            List<string> names = _board == null ? new List<string>()
+                : _board.Services.Where(service => service.Notify).Select(service => service.Name).ToList();
+            System.Threading.Tasks.Task.Run(delegate {
+                List<KeyValuePair<string, SendResult>> results = Notifier.SendTest(config, names);
+                bool ok = results.All(result => result.Value.Ok);
+                string text = string.Join("\n", results.Select(result => result.Key + "：" + (result.Value.Ok ? "已送达" : result.Value.Error)));
+                try {
+                    BeginInvoke(new Action(delegate {
+                        if (_tray != null)
+                            _tray.ShowBalloonTip(6000, ok ? "测试通知已送达" : "测试通知没有全部送达", text, ok ? ToolTipIcon.Info : ToolTipIcon.Warning);
+                    }));
+                } catch (InvalidOperationException) {
+                }
+            });
         }
 
         void ApplyClickThrough() {
@@ -1034,41 +1102,8 @@ namespace TinySticky {
             _ops.Add(new DrawOp { Kind = OpKind.Line, Layer = layer, Color = color, Bounds = new Rectangle(left, y, Math.Max(0, right - left), 0) });
         }
 
-        static void FillBox(Graphics graphics, Rectangle bounds, int radius, Color fill, Color border) {
-            if (bounds.Width <= 1 || bounds.Height <= 1) return;
-            var shape = new Rectangle(bounds.X, bounds.Y, bounds.Width - 1, bounds.Height - 1);
-            using (GraphicsPath path = Rounded(shape, radius)) {
-                if (!fill.IsEmpty)
-                    using (var brush = new SolidBrush(fill)) graphics.FillPath(brush, path);
-                if (!border.IsEmpty)
-                    using (var pen = new Pen(border)) graphics.DrawPath(pen, path);
-            }
-        }
-
-        static GraphicsPath Rounded(Rectangle r, int radius) {
-            var path = new GraphicsPath();
-            int d = Math.Min(radius * 2, Math.Min(r.Width, r.Height));
-            if (d <= 1) {
-                path.AddRectangle(r);
-                return path;
-            }
-            path.AddArc(r.X, r.Y, d, d, 180, 90);
-            path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-            path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-            path.CloseFigure();
-            return path;
-        }
-
         static Size Measure(string text, Font font) {
             return TextRenderer.MeasureText(text ?? "", font, new Size(int.MaxValue, int.MaxValue), MeasureFlags);
-        }
-
-        static Color Blend(Color top, Color under, float amount) {
-            return Color.FromArgb(
-                (int)Math.Round(top.R * amount + under.R * (1 - amount)),
-                (int)Math.Round(top.G * amount + under.G * (1 - amount)),
-                (int)Math.Round(top.B * amount + under.B * (1 - amount)));
         }
 
         int Dpi {

@@ -3,3 +3,6 @@
 dist/
 src/EmbeddedJson.cs
 src/BuildInfo.cs
+
+# 通知设置里有机器人地址和密钥。
+notify.json

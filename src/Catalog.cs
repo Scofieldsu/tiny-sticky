@@ -97,14 +97,7 @@ namespace TinySticky {
             name = (name ?? "").Trim();
             if (name.Length == 0) throw new InvalidOperationException("名字是空的");
             if (ports == null || ports.Count == 0) throw new InvalidOperationException("没有端口");
-            List<ServiceDefinition> services;
-            if (File.Exists(path)) {
-                CatalogLoad load = Parse(ReadShared(path), path, null);
-                if (!string.IsNullOrEmpty(load.Error)) throw new InvalidOperationException(load.Error);
-                services = load.Services;
-            } else {
-                services = Parse(EmbeddedJson.Text, null, null).Services;
-            }
+            List<ServiceDefinition> services = LoadForWrite(path);
             var fixedPorts = new SortedSet<int>();
             var dynamicPorts = new SortedSet<int>();
             foreach (int port in ports) {
@@ -140,7 +133,36 @@ namespace TinySticky {
             Write(path, Format(services));
         }
 
-        static void Write(string path, string text) {
+        internal static bool SetNotify(string path, IDictionary<string, NotifyChoice> choices) {
+            if (string.IsNullOrWhiteSpace(path)) throw new InvalidOperationException("没有可写的清单");
+            List<ServiceDefinition> services = LoadForWrite(path);
+            bool changed = false;
+            foreach (ServiceDefinition svc in services) {
+                NotifyChoice choice;
+                if (!choices.TryGetValue(svc.name, out choice)) continue;
+                bool? on = choice.On ? true : (bool?)null;
+                int? after = choice.After.HasValue ? ClampMinutes(choice.After.Value) : (int?)null;
+                if (svc.notify == on && svc.notifyAfter == after) continue;
+                svc.notify = on;
+                svc.notifyAfter = after;
+                changed = true;
+            }
+            if (changed) Write(path, Format(services));
+            return changed;
+        }
+
+        internal static List<ServiceDefinition> LoadForWrite(string path) {
+            if (!File.Exists(path)) return Parse(EmbeddedJson.Text, null, null).Services;
+            CatalogLoad load = Parse(ReadShared(path), path, null);
+            if (!string.IsNullOrEmpty(load.Error)) throw new InvalidOperationException(load.Error);
+            return load.Services;
+        }
+
+        internal static int ClampMinutes(int minutes) {
+            return Math.Max(0, Math.Min(1440, minutes));
+        }
+
+        internal static void Write(string path, string text) {
             string dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             string tmp = path + ".tmp";
@@ -183,6 +205,10 @@ namespace TinySticky {
                 string process = CleanProcess(svc.process);
                 if (process != null)
                     fields.Add("    \"process\": \"" + Esc(process) + "\"");
+                if (svc.notify == true)
+                    fields.Add("    \"notify\": true");
+                if (svc.notifyAfter.HasValue)
+                    fields.Add("    \"notifyAfter\": " + svc.notifyAfter.Value);
                 if (svc.ports != null && svc.ports.Count > 0) {
                     var ports = new StringBuilder();
                     ports.Append("    \"ports\": [\n");
@@ -206,7 +232,7 @@ namespace TinySticky {
             return sb.ToString();
         }
 
-        static string Esc(string value) {
+        internal static string Esc(string value) {
             if (string.IsNullOrEmpty(value)) return "";
             return value.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "").Replace("\n", "");
         }
@@ -231,7 +257,9 @@ namespace TinySticky {
                 name = svc.name.Trim(),
                 health = string.IsNullOrWhiteSpace(svc.health) ? null : svc.health.Trim(),
                 process = process,
-                ports = ports
+                ports = ports,
+                notify = svc.notify == true ? true : (bool?)null,
+                notifyAfter = svc.notifyAfter.HasValue ? ClampMinutes(svc.notifyAfter.Value) : (int?)null
             };
         }
     }

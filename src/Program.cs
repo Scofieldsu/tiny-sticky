@@ -6,6 +6,7 @@ using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -19,6 +20,8 @@ namespace TinySticky {
         [STAThread]
         static int Main(string[] args) {
             string command = args != null && args.Length > 0 ? args[0] : "";
+            // Built without a target framework attribute, .NET falls back to TLS 1.0, which DingTalk and Teams refuse.
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             try {
                 if (command == "--self-test") return SelfTest(args.Length > 1 ? args[1] : null);
                 if (command == "--scan") return Scan(args.Length > 1 ? args[1] : null);
@@ -29,6 +32,8 @@ namespace TinySticky {
                         if (arg == "--live") shot.Live = true;
                         else if (arg == "--collapsed") shot.Collapsed = true;
                         else if (arg == "--all") shot.AllUnknown = true;
+                        else if (arg == "--notify") shot.Notify = true;
+                        else if (arg == "--messages") shot.Messages = true;
                         else if (arg == "--theme" && i + 1 < args.Length) shot.Theme = args[++i];
                         else if (arg == "--scale" && i + 1 < args.Length)
                             shot.Scale = Math.Max(1, Math.Min(3, double.Parse(args[++i], CultureInfo.InvariantCulture)));
@@ -37,6 +42,7 @@ namespace TinySticky {
                     return Snapshot(shot);
                 }
                 if (command == "--write-icon") return WriteIcon(args.Length > 1 ? args[1] : "app.ico");
+                if (command == "--notify-test") return NotifyTest();
                 return Run();
             } catch (Exception ex) {
                 Log(ex);
@@ -92,13 +98,47 @@ namespace TinySticky {
             public bool Live;
             public bool Collapsed;
             public bool AllUnknown;
+            public bool Notify;
+            public bool Messages;
             public string Theme;
             public double Scale = 1;
+        }
+
+        static int NotifyTest() {
+            EnsureConsole();
+            NotifyLoad load = NotifyConfig.Load();
+            Console.WriteLine("notify file: " + (load.Path ?? "(none)"));
+            if (!string.IsNullOrEmpty(load.Error)) {
+                Console.WriteLine("notify: " + load.Error);
+                return 1;
+            }
+            if (!load.Config.AnyChannel) {
+                Console.WriteLine("no channel is enabled and complete");
+                return 1;
+            }
+            List<string> names = Catalog.Load().Services.Where(svc => svc.notify == true).Select(svc => svc.name).ToList();
+            bool ok = true;
+            foreach (KeyValuePair<string, SendResult> result in Notifier.SendTest(load.Config, names)) {
+                Console.WriteLine(result.Key + ": " + (result.Value.Ok ? "ok" : result.Value.Error));
+                ok &= result.Value.Ok;
+            }
+            return ok ? 0 : 1;
         }
 
         static int Snapshot(SnapshotOptions shot) {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            int dpi = (int)Math.Round(96 * shot.Scale);
+            if (shot.Notify || shot.Messages) {
+                using (Bitmap bitmap = shot.Notify ? NotifySnapshot(dpi) : MessagesSnapshot(dpi)) {
+                    string target = Path.GetFullPath(shot.Path);
+                    Directory.CreateDirectory(Path.GetDirectoryName(target));
+                    bitmap.Save(target, ImageFormat.Png);
+                }
+                EnsureConsole();
+                Console.WriteLine(Path.GetFullPath(shot.Path));
+                return 0;
+            }
             Board board = shot.Live ? BoardBuilder.Build(null) : SampleBoard();
             string note = shot.Live ? null : "示例提醒：周五 18:00 重启 MinIO，有事找值班同学";
             WindowSettings settings = WindowSettings.CreateDefault();
@@ -164,6 +204,67 @@ namespace TinySticky {
                 }
             }
             return board;
+        }
+
+        static NotifyConfig SampleNotifyConfig() {
+            return new NotifyConfig {
+                machine = "测试机 SRV-01",
+                dingtalk = new DingTalkSettings {
+                    enabled = true,
+                    webhook = "https://oapi.dingtalk.com/robot/send?access_token=6f1c9a3e85d24b0f9c7e1a2b4d6f8e09a",
+                    useKeyword = true,
+                    keyword = "Tiny",
+                    useSign = true,
+                    secret = "SEC8d2f4a6c1e3b5d7f9a0c2e4b6d83f2a",
+                    at = "mobiles",
+                    mobiles = "13800001234, 13900005678"
+                },
+                teams = new TeamsSettings {
+                    enabled = true,
+                    webhook = "https://prod-27.southeastasia.logic.azure.com/workflows/8b1d4e7a2c9f/triggers/manual/paths/invoke"
+                }
+            };
+        }
+
+        static Bitmap NotifySnapshot(int dpi) {
+            Board board = SampleBoard();
+            foreach (ServiceView service in board.Services) {
+                if (service.Name == "报表" || service.Name == "Gitea") service.Notify = true;
+                if (service.Name == "测试服务") {
+                    service.Notify = true;
+                    service.NotifyAfter = 10;
+                }
+            }
+            using (var form = new NotifyForm(SampleNotifyConfig(), @"C:\srv\notify.json", null, board, null, true, dpi)) {
+                form.ShowResults("✓ 10:32 已送达", Tone.Good, "✗ 10:33 失败：地址不存在（404），工作流可能已被删除或关闭", Tone.Bad);
+                return form.RenderSnapshot();
+            }
+        }
+
+        static Bitmap MessagesSnapshot(int dpi) {
+            NotifyConfig config = SampleNotifyConfig();
+            config.teams.buttonText = "打开监控";
+            config.teams.buttonUrl = "http://srv-01:8080/";
+            var day = new DateTime(2026, 12, 3);
+            Func<int, int, DateTime> at = (hour, minute) => day.AddHours(hour).AddMinutes(minute);
+            AlertMessage alert = Alerts.Compose(new[] {
+                new AlertItem { Name = "报表", State = RunState.Down, Since = at(8, 40), Detail = "7000 页面 未监听" }
+            }, config.MachineName, at(8, 45));
+            AlertMessage recovered = Alerts.Compose(new[] {
+                new AlertItem { Name = "报表", State = RunState.Up, Recovered = true, Since = at(8, 40), Until = at(9, 3), Detail = "" }
+            }, config.MachineName, at(9, 4));
+            AlertMessage merged = Alerts.Compose(new[] {
+                new AlertItem { Name = "报表", State = RunState.Down, Since = at(10, 0), Detail = "7000 页面 未监听" },
+                new AlertItem { Name = "测试服务", State = RunState.Partial, Since = at(9, 55), Detail = "8083 抓包 未监听" },
+                new AlertItem { Name = "Gitea", State = RunState.Unhealthy, Since = at(10, 0), Detail = "健康检查失败 http://127.0.0.1:3000/api/healthz" }
+            }, config.MachineName, at(10, 5));
+            var exhibits = new List<Exhibit> {
+                new Exhibit { Caption = "钉钉 · 异常", Note = "单个服务，@ 了值班成员", Time = "08:45", DingTalk = Webhooks.DingTalk(config.dingtalk, alert) },
+                new Exhibit { Caption = "钉钉 · 恢复", Note = "恢复不 @ 人", Time = "09:04", DingTalk = Webhooks.DingTalk(config.dingtalk, recovered) },
+                new Exhibit { Caption = "Teams · 异常", Note = "10:00 重启，三个服务同一轮到点，合并成一张", Time = "10:05", Teams = Webhooks.Teams(config.teams, merged) },
+                new Exhibit { Caption = "Teams · 恢复", Note = "绿色卡片", Time = "09:04", Teams = Webhooks.Teams(config.teams, recovered) }
+            };
+            using (var kit = new Kit(dpi)) return MessageArt.Gallery(kit, exhibits, 2);
         }
 
         static Listener Listen(int port, int pid, string process, bool loopback) {
@@ -272,9 +373,17 @@ namespace TinySticky {
             check(SharedNote.Clean("  周五\r\n重启   MinIO ") == "周五 重启 MinIO", "note is kept on one line");
             check(SharedNote.Clean(new string('字', 260)).Length == 200, "note is capped at 200 characters");
 
+            NotifyChecks(check);
+            WebhookChecks(check);
+
             string scratch = ScratchDir();
             check(scratch != null, "scratch folder is writable");
             if (scratch != null) {
+                try {
+                    NotifyFileChecks(check, scratch);
+                } catch (Exception ex) {
+                    check(false, "notify files: " + ex.Message);
+                }
                 try {
                     string path = Path.Combine(scratch, "services.json");
                     File.WriteAllText(path, Catalog.EmbeddedText(), new UTF8Encoding(true));
@@ -319,6 +428,296 @@ namespace TinySticky {
             if (!string.IsNullOrEmpty(reportPath))
                 File.WriteAllText(reportPath, report, new UTF8Encoding(false));
             return failed == 0 ? 0 : 1;
+        }
+
+        static Board OneService(string name, RunState state, bool notify, int? after, DateTime at) {
+            var board = new Board { ScannedAt = at };
+            board.Services.Add(new ServiceView { Name = name, State = state, Notify = notify, NotifyAfter = after });
+            return board;
+        }
+
+        static void NotifyChecks(Action<bool, string> check) {
+            DateTime t0 = new DateTime(2026, 12, 3, 8, 40, 0);
+            bool changed;
+            Func<AlertProgress, RunState, bool, int?, double, List<AlertItem>> step = (progress, state, notify, after, minutes) =>
+                Alerts.Step(progress, OneService("报表", state, notify, after, t0.AddMinutes(minutes)), 5, true, t0.AddMinutes(minutes), out changed);
+
+            var blip = new AlertProgress();
+            int sent = 0;
+            foreach (double m in new[] { 0, 1, 2 }) sent += step(blip, RunState.Down, true, null, m).Count;
+            foreach (double m in new[] { 2.5, 3, 8 }) sent += step(blip, RunState.Up, true, null, m).Count;
+            check(sent == 0 && blip.Services.Count == 0, "a two-minute outage during an update sends nothing");
+
+            var outage = new AlertProgress();
+            int early = 0;
+            foreach (double m in new[] { 0, 1, 2, 3, 4, 4.9 }) early += step(outage, RunState.Down, true, null, m).Count;
+            List<AlertItem> due = step(outage, RunState.Down, true, null, 5);
+            int again = step(outage, RunState.Down, true, null, 6).Count + step(outage, RunState.Partial, true, null, 30).Count;
+            check(early == 0 && due.Count == 1 && !due[0].Recovered && due[0].Since == t0 && again == 0,
+                "five minutes down alerts exactly once");
+            int recoverEarly = step(outage, RunState.Up, true, null, 31).Count + step(outage, RunState.Up, true, null, 31.5).Count;
+            List<AlertItem> back = step(outage, RunState.Up, true, null, 32);
+            check(recoverEarly == 0 && back.Count == 1 && back[0].Recovered && back[0].Until == t0.AddMinutes(31)
+                && outage.Services.Count == 0, "recovery is sent after one minute of normal");
+
+            var flap = new AlertProgress();
+            step(flap, RunState.Down, true, null, 0);
+            step(flap, RunState.Down, true, null, 5);
+            int flapped = step(flap, RunState.Up, true, null, 6).Count + step(flap, RunState.Down, true, null, 6.5).Count
+                + step(flap, RunState.Up, true, null, 7).Count;
+            List<AlertItem> flapBack = step(flap, RunState.Up, true, null, 8);
+            check(flapped == 0 && flapBack.Count == 1 && flapBack[0].Until == t0.AddMinutes(7),
+                "a flap while recovering stays quiet and recovery counts from the last failure");
+
+            var blind = new AlertProgress();
+            step(blind, RunState.Down, true, null, 0);
+            var failedScan = new Board { ScanFailed = true, ScannedAt = t0.AddMinutes(10) };
+            failedScan.Services.Add(new ServiceView { Name = "报表", State = RunState.Unknown, Notify = true });
+            check(Alerts.Step(blind, failedScan, 5, true, t0.AddMinutes(10), out changed).Count == 0 && !changed
+                && blind.Services.Count == 1, "a failed scan is skipped");
+
+            var quiet = new AlertProgress();
+            int silent = 0;
+            foreach (double m in new[] { 0, 5, 10 }) silent += step(quiet, RunState.Down, false, null, m).Count;
+            List<AlertItem> late = step(quiet, RunState.Down, true, null, 11);
+            check(silent == 0 && late.Count == 1 && late[0].Since == t0, "ticking a service that is already down alerts on the next scan");
+            step(quiet, RunState.Up, false, null, 12);
+            check(step(quiet, RunState.Up, false, null, 14).Count == 0 && quiet.Services.Count == 0,
+                "unticking after an alert skips the recovery");
+
+            var own = new AlertProgress();
+            int ownEarly = step(own, RunState.Down, true, 10, 0).Count + step(own, RunState.Down, true, 10, 5).Count;
+            check(ownEarly == 0 && step(own, RunState.Down, true, 10, 10).Count == 1, "a per-service delay beats the default");
+            check(step(new AlertProgress(), RunState.Down, true, 0, 0).Count == 1, "a delay of 0 alerts on the first scan");
+
+            var noRecover = new AlertProgress();
+            Alerts.Step(noRecover, OneService("报表", RunState.Down, true, null, t0), 5, false, t0, out changed);
+            Alerts.Step(noRecover, OneService("报表", RunState.Down, true, null, t0.AddMinutes(5)), 5, false, t0.AddMinutes(5), out changed);
+            Alerts.Step(noRecover, OneService("报表", RunState.Up, true, null, t0.AddMinutes(6)), 5, false, t0.AddMinutes(6), out changed);
+            check(Alerts.Step(noRecover, OneService("报表", RunState.Up, true, null, t0.AddMinutes(8)), 5, false, t0.AddMinutes(8), out changed).Count == 0,
+                "recovery messages can be turned off");
+
+            var two = new Board { ScannedAt = t0.AddMinutes(5) };
+            two.Services.Add(new ServiceView { Name = "报表", State = RunState.Down, Notify = true });
+            two.Services.Add(new ServiceView { Name = "Gitea", State = RunState.Unhealthy, Notify = true, HealthUrl = "http://127.0.0.1:3000/api/healthz" });
+            var pair = new AlertProgress();
+            Alerts.Step(pair, new Board { ScannedAt = t0, Services = { two.Services[0], two.Services[1] } }, 5, true, t0, out changed);
+            List<AlertItem> both = Alerts.Step(pair, two, 5, true, t0.AddMinutes(5), out changed);
+            AlertMessage merged = Alerts.Compose(both, "SRV-01", t0.AddMinutes(5));
+            check(both.Count == 2 && merged.Title == "【异常】2 个服务" && both[1].Detail.Contains("healthz"),
+                "services due in the same scan share one message");
+
+            var config = new NotifyConfig { machine = "测试机" };
+            config.dingtalk = new DingTalkSettings {
+                enabled = true, webhook = "https://oapi.dingtalk.com/robot/send?access_token=abc",
+                useKeyword = true, keyword = "Tiny", at = "mobiles", mobiles = "13800001234，13900005678"
+            };
+            AlertMessage single = Alerts.Compose(new[] { due[0] }, config.MachineName, t0.AddMinutes(5));
+            DingTalkText ding = Webhooks.DingTalk(config.dingtalk, single);
+            check(single.Title == "【异常】报表 未启动" && ding.Lines[0] == "从 08:40 开始，已持续 5 分钟"
+                && ding.Foot == "测试机 · Tiny" && ding.AtMobiles.Count == 2, "dingtalk alert carries the keyword and the mentions");
+            string body = Webhooks.DingTalkBody(config.dingtalk, single);
+            check(body.Contains("\"msgtype\":\"markdown\"") && body.Contains("@13800001234") && body.Contains("\"atMobiles\":[\"13800001234\",\"13900005678\"]"),
+                "dingtalk body is markdown with mentions");
+            AlertMessage recovered = Alerts.Compose(new[] { back[0] }, config.MachineName, t0.AddMinutes(32));
+            check(Webhooks.DingTalk(config.dingtalk, recovered).At == null && recovered.Title == "【恢复】报表 恢复正常"
+                && Alerts.RecoverLine(back[0]) == "异常持续 31 分钟（08:40 – 09:11）", "recovery mentions nobody and states the span");
+            check(Webhooks.DingTalk(config.dingtalk, Alerts.Test(config, new List<string>(), t0)).At == null, "test messages mention nobody");
+
+            config.teams = new TeamsSettings { enabled = true, webhook = "https://example.invalid/workflows/x", buttonUrl = "http://srv/" };
+            string card = Webhooks.TeamsBody(config.teams, merged);
+            check(card.Contains("application/vnd.microsoft.card.adaptive") && card.Contains("\"AdaptiveCard\"")
+                && card.Contains("\"attention\"") && card.Contains("Action.OpenUrl") && card.Contains("打开监控"),
+                "teams alert is a red adaptive card with a button");
+            check(Webhooks.TeamsBody(config.teams, recovered).Contains("\"good\""), "teams recovery card is green");
+
+            check(Webhooks.Sign("SECtest0123456789", 1700000000000) == "yBKp5IlG6qCzcQWmgyRK%2FziJBdVNJmHfFE2ST%2FCzT%2Fg%3D",
+                "dingtalk signature matches the documented algorithm");
+            var signed = new DingTalkSettings { webhook = "https://oapi.dingtalk.com/robot/send?access_token=abc", useSign = true, secret = "SECx" };
+            check(Webhooks.DingTalkUrl(signed, 42).StartsWith("https://oapi.dingtalk.com/robot/send?access_token=abc&timestamp=42&sign="),
+                "signed url appends timestamp and sign");
+
+            string error;
+            NotifyConfig empty = NotifyConfig.Parse("{}", out error);
+            check(error == null && empty.after == 5 && empty.recover && !empty.AnyChannel, "notify settings default to 5 minutes");
+            check(NotifyConfig.Parse("{\"after\": 99999}", out error).AfterMinutes == 1440, "delay is capped at one day");
+            NotifyConfig back2 = NotifyConfig.Parse(config.Format(), out error);
+            check(error == null && back2.dingtalk.keyword == "Tiny" && back2.teams.buttonUrl == "http://srv/" && back2.machine == "测试机",
+                "notify settings survive a save");
+            var unsafeRobot = new NotifyConfig { dingtalk = new DingTalkSettings { enabled = true, webhook = config.dingtalk.webhook } };
+            check(!unsafeRobot.DingTalkReady && unsafeRobot.ChannelErrors(true).Count == 1, "a robot without any security setting is refused");
+            check(config.DingTalkReady && config.TeamsReady, "complete channels are ready");
+        }
+
+        static void NotifyFileChecks(Action<bool, string> check, string scratch) {
+            string path = Path.Combine(scratch, "notify-services.json");
+            File.WriteAllText(path, Catalog.EmbeddedText(), new UTF8Encoding(true));
+            Catalog.SetNotify(path, new Dictionary<string, NotifyChoice> {
+                { "MinIO", new NotifyChoice { On = true, After = 10 } }
+            });
+            Catalog.Upsert(path, "钉钉", "DingTalk", new List<int> { 8440 });
+            ServiceDefinition minio = Find(Catalog.Parse(File.ReadAllText(path), path, null), "MinIO");
+            check(minio != null && minio.notify == true && minio.notifyAfter == 10, "subscriptions survive a rename elsewhere in the catalog");
+            Catalog.SetNotify(path, new Dictionary<string, NotifyChoice> { { "MinIO", new NotifyChoice { On = false } } });
+            string text = File.ReadAllText(path);
+            check(!text.Contains("notify"), "unsubscribing leaves no notify fields behind");
+
+            string lockDir = Path.Combine(scratch, "lock");
+            using (FileStream first = Notifier.TryLock(lockDir)) {
+                FileStream second = Notifier.TryLock(lockDir);
+                check(first != null && second == null, "only one sticky holds the send lock");
+                if (second != null) second.Dispose();
+            }
+            using (FileStream again = Notifier.TryLock(lockDir)) check(again != null, "the send lock is free once released");
+
+            DateTime now = new DateTime(2026, 12, 3, 10, 0, 0);
+            var progress = new AlertProgress { Updated = now.AddMinutes(-3) };
+            progress.Services["报表"] = new AlertTrack { Phase = AlertPhase.Alerted, Since = now.AddMinutes(-20) };
+            File.WriteAllText(Path.Combine(lockDir, "alerts.someone.json"), Notifier.FormatProgress(progress));
+            AlertProgress adopted = Notifier.Adopt(lockDir, now);
+            check(adopted != null && adopted.Services.ContainsKey("报表") && adopted.Services["报表"].Phase == AlertPhase.Alerted
+                && adopted.Services["报表"].Since == now.AddMinutes(-20), "a new sender picks up recent progress");
+            check(Notifier.Adopt(lockDir, now.AddMinutes(30)) == null, "stale progress is ignored");
+
+            int closed = ClosedPort();
+            var config = new NotifyConfig {
+                machine = "测试机",
+                dingtalk = new DingTalkSettings {
+                    enabled = true, useKeyword = true, keyword = "Tiny",
+                    webhook = "https://127.0.0.1:" + closed + "/robot/send?access_token=abc"
+                }
+            };
+            string leadDir = Path.Combine(scratch, "lead");
+            var failed = new ManualResetEvent(false);
+            string failure = null;
+            using (var notifier = new Notifier(leadDir, () => new NotifyLoad { Config = config })) {
+                notifier.Failed += delegate(string title, string text) {
+                    failure = title;
+                    failed.Set();
+                };
+                notifier.OnBoard(OneService("报表", RunState.Down, true, 0, DateTime.Now));
+                bool raised = failed.WaitOne(15000);
+                check(notifier.Leader && raised && failure == "钉钉通知没发出去" && notifier.StatusText().Contains("发送失败"),
+                    "a send that fails warns once and waits to retry");
+                check(Directory.GetFiles(leadDir, "alerts.*.json").Length == 1, "the sender saves its progress");
+            }
+            using (FileStream released = Notifier.TryLock(leadDir)) check(released != null, "closing the sticky releases the send lock");
+        }
+
+        static void WebhookChecks(Action<bool, string> check) {
+            string request;
+            var ding = new DingTalkSettings {
+                useSign = true, secret = "SECtest0123456789", useKeyword = true, keyword = "Tiny", at = "mobiles", mobiles = "13800001234"
+            };
+            var item = new AlertItem { Name = "报表", State = RunState.Down, Since = DateTime.Now.AddMinutes(-5), Detail = "7000 页面 未监听" };
+            AlertMessage alert = Alerts.Compose(new[] { item }, "测试机", DateTime.Now);
+            SendResult sent = Hook("200 OK", "{\"errcode\":0,\"errmsg\":\"ok\"}", url => {
+                ding.webhook = url + "/robot/send?access_token=abc";
+                return Webhooks.SendDingTalk(ding, alert);
+            }, out request);
+            string line = request == null ? "" : request.Substring(0, Math.Max(0, request.IndexOf('\r')));
+            int at = line.IndexOf("&timestamp=", StringComparison.Ordinal);
+            int signAt = line.IndexOf("&sign=", StringComparison.Ordinal);
+            bool signed = false;
+            if (at > 0 && signAt > at) {
+                long ms;
+                if (long.TryParse(line.Substring(at + 11, signAt - at - 11), out ms)) {
+                    string sign = line.Substring(signAt + 6).Split(' ')[0];
+                    signed = sign == Webhooks.Sign(ding.secret, ms);
+                }
+            }
+            check(sent.Ok && line.StartsWith("POST /robot/send?access_token=abc&timestamp=") && signed
+                && request.Contains("Content-Type: application/json; charset=utf-8")
+                && request.Contains("\"msgtype\":\"markdown\"") && request.Contains("测试机 · Tiny"),
+                "dingtalk post is signed json and is accepted");
+            SendResult keyword = Hook("200 OK", "{\"errcode\":310000,\"errmsg\":\"keywords not in content\"}", url => {
+                ding.webhook = url + "/robot/send?access_token=abc";
+                return Webhooks.SendDingTalk(ding, alert);
+            }, out request);
+            check(!keyword.Ok && keyword.Error.Contains("关键词"), "a missing keyword is explained");
+
+            var teams = new TeamsSettings();
+            SendResult card = Hook("202 Accepted", "", url => {
+                teams.webhook = url + "/workflows/x";
+                return Webhooks.SendTeams(teams, alert);
+            }, out request);
+            check(card.Ok && request != null && request.Contains("AdaptiveCard"), "teams accepts the card");
+            SendResult gone = Hook("404 Not Found", "", url => {
+                teams.webhook = url + "/workflows/x";
+                return Webhooks.SendTeams(teams, alert);
+            }, out request);
+            check(!gone.Ok && gone.Error.Contains("404"), "a deleted workflow is explained");
+            teams.webhook = "http://127.0.0.1:" + ClosedPort() + "/workflows/x";
+            SendResult refused = Webhooks.SendTeams(teams, alert);
+            check(!refused.Ok && refused.Error.Contains("连不上"), "an unreachable address is explained");
+        }
+
+        static int ClosedPort() {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            listener.Stop();
+            return port;
+        }
+
+        // One-shot HTTP server on loopback: answers a single request and hands back what it received.
+        static SendResult Hook(string status, string reply, Func<string, SendResult> send, out string request) {
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            string seen = null;
+            try {
+                int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+                Task serve = Task.Run(delegate {
+                    using (TcpClient client = listener.AcceptTcpClient())
+                    using (NetworkStream stream = client.GetStream()) {
+                        stream.ReadTimeout = 5000;
+                        var received = new List<byte>();
+                        var chunk = new byte[8192];
+                        int head = -1;
+                        int length = 0;
+                        bool continued = false;
+                        while (head < 0 || received.Count < head + 4 + length) {
+                            int read = stream.Read(chunk, 0, chunk.Length);
+                            if (read <= 0) break;
+                            received.AddRange(chunk.Take(read));
+                            if (head >= 0) continue;
+                            for (int i = 0; i + 3 < received.Count; i++) {
+                                if (received[i] == 13 && received[i + 1] == 10 && received[i + 2] == 13 && received[i + 3] == 10) {
+                                    head = i;
+                                    break;
+                                }
+                            }
+                            if (head < 0) continue;
+                            string headers = Encoding.ASCII.GetString(received.Take(head).ToArray());
+                            foreach (string header in headers.Split(new[] { "\r\n" }, StringSplitOptions.None)) {
+                                if (header.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                                    int.TryParse(header.Substring(15).Trim(), out length);
+                            }
+                            if (!continued && headers.IndexOf("Expect: 100-continue", StringComparison.OrdinalIgnoreCase) >= 0
+                                && received.Count < head + 4 + length) {
+                                byte[] go = Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n");
+                                stream.Write(go, 0, go.Length);
+                                continued = true;
+                            }
+                        }
+                        seen = Encoding.UTF8.GetString(received.ToArray());
+                        byte[] body = Encoding.UTF8.GetBytes(reply);
+                        byte[] answer = Encoding.ASCII.GetBytes("HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: "
+                            + body.Length + "\r\nConnection: close\r\n\r\n");
+                        stream.Write(answer, 0, answer.Length);
+                        stream.Write(body, 0, body.Length);
+                    }
+                });
+                SendResult result = send("http://127.0.0.1:" + port);
+                try {
+                    serve.Wait(5000);
+                } catch {
+                }
+                request = seen;
+                return result;
+            } finally {
+                listener.Stop();
+            }
         }
 
         static ServiceDefinition Find(CatalogLoad load, string name) {

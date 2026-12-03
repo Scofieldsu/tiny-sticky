@@ -53,7 +53,9 @@ namespace TinySticky {
                     var view = new ServiceView {
                         Name = svc.name,
                         HealthUrl = svc.health,
-                        Process = process
+                        Process = process,
+                        Notify = svc.notify == true,
+                        NotifyAfter = svc.notifyAfter
                     };
                     int listening = 0;
                     var own = new HashSet<int>();
