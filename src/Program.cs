@@ -151,14 +151,22 @@ namespace TinySticky {
                 if (handle == IntPtr.Zero) return 1;
                 form.SetBoard(board);
                 // GDI text drops anti-aliasing on 32-bit bitmaps, so draw on an opaque one.
-                using (var bitmap = new Bitmap(Math.Max(1, form.ClientSize.Width), Math.Max(1, form.ClientSize.Height), PixelFormat.Format24bppRgb)) {
+                using (var bitmap = new Bitmap(Math.Max(1, form.ClientSize.Width), Math.Max(1, form.ClientSize.Height), PixelFormat.Format24bppRgb))
+                using (var shown = new Bitmap(bitmap.Width, bitmap.Height, PixelFormat.Format24bppRgb)) {
                     using (Graphics graphics = Graphics.FromImage(bitmap)) {
                         graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
                         form.Render(graphics);
                     }
+                    // The window is translucent, so on a light desktop it looks paler than its palette.
+                    using (Graphics graphics = Graphics.FromImage(shown))
+                    using (var fade = new ImageAttributes()) {
+                        graphics.Clear(Color.White);
+                        fade.SetColorMatrix(new ColorMatrix { Matrix33 = (float)form.Opacity });
+                        graphics.DrawImage(bitmap, new Rectangle(Point.Empty, bitmap.Size), 0, 0, bitmap.Width, bitmap.Height, GraphicsUnit.Pixel, fade);
+                    }
                     string full = Path.GetFullPath(shot.Path);
                     Directory.CreateDirectory(Path.GetDirectoryName(full));
-                    bitmap.Save(full, ImageFormat.Png);
+                    shown.Save(full, ImageFormat.Png);
                 }
             }
             EnsureConsole();
